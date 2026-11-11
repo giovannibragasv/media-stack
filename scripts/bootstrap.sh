@@ -38,6 +38,7 @@ echo "▶ creating folders (config: $CONFIG_ROOT, data: $DATA_ROOT)"
 mkdir -p \
   "$CONFIG_ROOT" \
   "$CONFIG_ROOT/uploader" \
+  "$CONFIG_ROOT/recyclarr" \
   "$DATA_ROOT/downloads/incomplete" \
   "$DATA_ROOT/movies" \
   "$DATA_ROOT/tv" \
