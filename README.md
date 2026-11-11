@@ -23,6 +23,7 @@ twice and your torrents keep seeding.
 | **Jellyfin** | Media server / frontend | `lscr.io/linuxserver/jellyfin` | http://localhost:8096 |
 | **FlareSolverr** | Cloudflare solver for protected public indexers | `ghcr.io/flaresolverr/flaresolverr` | http://localhost:8191 |
 | **Uploader** | Sends imported movies to Google Drive, then frees local space | built from `docker/uploader` | (no UI) |
+| **Bazarr** | Subtitles for Radarr and Sonarr imports | `lscr.io/linuxserver/bazarr` | http://localhost:6767 |
 
 All services share a private Docker bridge network `media-net` and reach each
 other by name (e.g. Prowlarr → `http://flaresolverr:8191`). Containers are named
@@ -178,6 +179,23 @@ paths, not host paths:
   `http://flaresolverr:8191`, tag it `cf`, and tag Cloudflare-protected indexers
   `cf` so they route through it.
 
+### Bazarr (subtitles)
+
+- **Settings ▸ Radarr** and **Settings ▸ Sonarr:** enable each, host `radarr` /
+  `sonarr`, ports `7878` / `8989`, and the API key from that app's
+  **Settings ▸ General**. Bazarr sees the same `/data` paths, so no path mapping
+  is needed.
+- **Settings ▸ Providers:** add at least one subtitle provider (OpenSubtitles.com
+  needs a free account).
+- **Settings ▸ Languages:** create a language profile with **Portuguese (Brazil)**
+  first and **English** second, then set it as the default for movies and series.
+  Change the order to suit your household.
+- Bazarr writes `.srt` files next to the video, so it only helps while the file
+  is on disk. With the [Drive uploader](scripts/README.md#drive_syncpy) in
+  `apagar` mode, a movie's folder (with any subtitle already in it) goes to
+  Drive about 10 minutes after import, and Bazarr can't add subtitles after
+  that. TV is not uploaded, so series are unaffected.
+
 ## Scripts
 
 - **`scripts/backup_config.sh`** backs up `config/`. See
@@ -250,7 +268,7 @@ line does the same: `30 3 * * * /path/to/media-stack/scripts/backup_config.sh`.
 
 Actively planned in the (gitignored) `planning/` folder — VPN via Gluetun,
 Tailscale remote access, CinemaZ as a private indexer, per-category seeding
-rules, Recyclarr/TRaSH profiles, Bazarr subtitles, and a move to a dedicated
+rules, Recyclarr/TRaSH profiles, and a move to a dedicated
 Linux server + external HDD.
 
 ## License & ethics
