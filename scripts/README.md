@@ -40,6 +40,12 @@ checkout. Ports come from `docker compose config`, so shell variables override
 `/config` mount, or the compose config when it has none. It needs `jq`. Nothing
 is changed apart from the two probe files.
 
+## `backup_config.sh`
+
+Timestamped, consistent backup of `config/` while the stack runs. See
+[Backups and restore](../README.md#backups-and-restore) for options, the restore
+steps and the optional launchd schedule.
+
 ## `import_letterboxd_to_radarr.py`
 
 Bulk-import a [Letterboxd](https://letterboxd.com) watchlist into Radarr.
