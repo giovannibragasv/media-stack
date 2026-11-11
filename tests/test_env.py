@@ -81,6 +81,7 @@ class EnvValueTest(unittest.TestCase):
             made,
             [
                 "config",
+                "config/recyclarr",
                 "config/uploader",
                 "data",
                 "data/downloads",
