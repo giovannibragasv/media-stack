@@ -31,7 +31,7 @@ These are the conventions for every change to media-stack, whether a person or a
 
 - **Public repo.** Nothing personal or secret is committed: no `.env`, `config/`, `data/`, API keys, LAN addresses, usernames or watchlist exports. `.gitignore` covers the folders; you cover the content.
 - **One `/data` mount.** Every media service mounts `${DATA_ROOT}` at `/data`. Never split downloads and libraries into separate mounts, or hardlinks silently become copies.
-- **Storage is configured in `.env` only.** Paths go through `CONFIG_ROOT` and `DATA_ROOT`; scripts read them the same way `scripts/bootstrap.sh` does.
+- **Storage is configured in `.env` only.** Paths go through `CONFIG_ROOT` and `DATA_ROOT`; scripts read them through `scripts/lib/env.sh`, which asks `docker compose`, so shell overrides, quoting and comments resolve exactly as compose resolves them.
 - **Scripts that change live data** (Radarr, qBittorrent, files under `data/`) default to safe behaviour and offer `--dry-run`.
 - **Scripts are idempotent.** Running one twice converges to the same state.
 - **Comments only explain a non-obvious _why_.** A deliberate shortcut gets `# shortcut: <the limit>, <when to upgrade>`.
