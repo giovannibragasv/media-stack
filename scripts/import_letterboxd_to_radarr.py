@@ -6,6 +6,11 @@ Reads a Letterboxd CSV (columns: Date,Name,Year,Letterboxd URI), looks each
 title up against the Radarr API, and adds the matched movie to Radarr with a
 chosen quality profile and root folder. Movies already present are skipped.
 
+Every movie it adds is tagged with its provenance: `src-letterboxd` and
+`wl-YYYY-MM` (the month of the run). `--backfill-tags` is a separate mode: it
+adds `src-letterboxd` to movies already in Radarr that appear in the CSV, and
+adds no new movies.
+
 Anything Radarr can't confidently match is written to an "unmatched" CSV so you
 can review it by hand (these are often miniseries/TV that belong in Sonarr, or
 titles whose year/spelling differs from TMDB).
@@ -27,10 +32,18 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date
 
 import requests
 
 log = logging.getLogger("letterboxd2radarr")
+
+SOURCE_TAG = "src-letterboxd"
+
+
+def provenance_labels(today: date) -> list[str]:
+    # Radarr tag labels only allow [a-z0-9-], so `src:letterboxd` becomes `src-letterboxd`.
+    return [SOURCE_TAG, f"wl-{today:%Y-%m}"]
 
 
 @dataclass
@@ -43,14 +56,21 @@ class Config:
     sleep: float
     dry_run: bool
     limit: int | None
+    backfill_tags: bool
 
 
 class Radarr:
     """Thin Radarr v3 API client."""
 
-    def __init__(self, base_url: str, api_key: str, sleep: float = 0.5):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        sleep: float = 0.5,
+        session: requests.Session | None = None,
+    ):
         self.base = base_url.rstrip("/") + "/api/v3"
-        self.session = requests.Session()
+        self.session = session or requests.Session()
         self.session.headers.update({"X-Api-Key": api_key})
         self.sleep = sleep
 
@@ -72,19 +92,45 @@ class Radarr:
         r.raise_for_status()
         return r.json()
 
+    def put(self, path: str, payload: dict):
+        r = self.session.put(f"{self.base}{path}", json=payload, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
     def ping(self) -> str:
         """Return Radarr version; raises if unreachable/unauthorized."""
         return self.get("/system/status").get("version", "unknown")
 
-    def existing_tmdb_ids(self) -> set[int]:
-        """All tmdbIds currently in Radarr — fetched ONCE (not per row)."""
-        return {m["tmdbId"] for m in self.get("/movie") if m.get("tmdbId")}
+    def movies_by_tmdb_id(self) -> dict[int, dict]:
+        """All movies currently in Radarr keyed by tmdbId — fetched ONCE (not per row)."""
+        return {m["tmdbId"]: m for m in self.get("/movie") if m.get("tmdbId")}
+
+    def tag_ids(self) -> dict[str, int]:
+        return {t["label"]: t["id"] for t in self.get("/tag")}
+
+    def ensure_tags(self, labels: list[str]) -> dict[str, int]:
+        """Label -> id for each label, creating only the ones Radarr doesn't have yet."""
+        ids = self.tag_ids()
+        for label in labels:
+            if label not in ids:
+                created = self.post("/tag", {"label": label})
+                if not created:
+                    raise RuntimeError(f"Radarr rejected tag label {label!r}")
+                ids[label] = created["id"]
+        return {label: ids[label] for label in labels}
+
+    def add_tags(self, movie_ids: list[int], tag_ids: list[int]) -> None:
+        """Union tag_ids into each movie's tags in one bulk call; never removes a tag."""
+        self.put(
+            "/movie/editor",
+            {"movieIds": movie_ids, "tags": tag_ids, "applyTags": "add"},
+        )
 
     def lookup(self, term: str) -> list[dict]:
         self._throttle()
         return self.get("/movie/lookup", term=term)
 
-    def add_movie(self, movie: dict, cfg: Config) -> dict | None:
+    def add_movie(self, movie: dict, cfg: Config, tag_ids: list[int]) -> dict | None:
         payload = {
             "title": movie["title"],
             "year": movie["year"],
@@ -95,6 +141,7 @@ class Radarr:
             "rootFolderPath": cfg.root_folder,
             "qualityProfileId": cfg.quality_profile_id,
             "minimumAvailability": "released",
+            "tags": tag_ids,
             "addOptions": {"searchForMovie": cfg.search_on_add},
         }
         self._throttle()
@@ -127,9 +174,89 @@ def read_watchlist(path: str) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def run(cfg: Config, csv_path: str, unmatched_path: str) -> int:
-    radarr = Radarr(cfg.radarr_url, cfg.api_key, sleep=cfg.sleep)
+@dataclass
+class Plan:
+    labels: list[str]
+    missing_labels: list[str]
+    movies_to_add: list[dict]
+    movie_ids_to_tag: list[int]
 
+
+def resolve(radarr: Radarr, rows: list[dict]) -> tuple[dict[int, dict], list[dict]]:
+    """Look each row up. Returns the best match per tmdbId, and the rows with no match."""
+    matches: dict[int, dict] = {}
+    unmatched: list[dict] = []
+    for i, row in enumerate(rows, 1):
+        title = (row.get("Name") or "").strip().strip('"')
+        year = parse_year(row.get("Year", ""))
+        if not title:
+            continue
+        term = f"{title} {year}" if year else title
+        prefix = f"[{i}/{len(rows)}] {term}"
+
+        try:
+            results = radarr.lookup(term)
+        except requests.RequestException as e:
+            log.warning("%s -> lookup failed: %s", prefix, e)
+            unmatched.append({**row, "reason": "lookup_error"})
+            continue
+
+        movie = pick_best_match(results, year)
+        if not movie:
+            log.info("%s -> no confident match (maybe TV/miniseries?)", prefix)
+            unmatched.append({**row, "reason": "no_match"})
+            continue
+        log.debug("%s -> tmdb=%s", prefix, movie["tmdbId"])
+        matches[movie["tmdbId"]] = movie
+    return matches, unmatched
+
+
+def build_plan(
+    matches: dict[int, dict],
+    in_radarr: dict[int, dict],
+    tag_ids: dict[str, int],
+    backfill: bool,
+    today: date,
+) -> Plan:
+    if backfill:
+        src = tag_ids.get(SOURCE_TAG)
+        present = [in_radarr[t] for t in matches if t in in_radarr]
+        to_tag = [m["id"] for m in present if src not in m.get("tags", [])]
+        to_add: list[dict] = []
+        labels = [SOURCE_TAG] if to_tag else []
+    else:
+        to_tag = []
+        to_add = [m for t, m in matches.items() if t not in in_radarr]
+        labels = provenance_labels(today) if to_add else []
+    return Plan(labels, [label for label in labels if label not in tag_ids], to_add, to_tag)
+
+
+def log_plan(plan: Plan) -> None:
+    if plan.missing_labels:
+        log.info("Would create tags: %s", ", ".join(plan.missing_labels))
+    for movie in plan.movies_to_add:
+        log.info("WOULD ADD: %s (%s) tmdb=%s", movie["title"], movie.get("year"), movie["tmdbId"])
+    log.info("Would tag %d movies with %s", len(plan.movie_ids_to_tag), SOURCE_TAG)
+
+
+def apply(radarr: Radarr, plan: Plan, cfg: Config) -> int:
+    """Apply the plan. Returns how many adds Radarr rejected."""
+    tags = radarr.ensure_tags(plan.labels) if plan.labels else {}
+    rejected = 0
+    for movie in plan.movies_to_add:
+        result = radarr.add_movie(movie, cfg, list(tags.values()))
+        if result:
+            log.info("ADDED: %s (%s)", result.get("title"), result.get("year"))
+        else:
+            log.info("skipped %s (already exists / rejected)", movie["title"])
+            rejected += 1
+    if plan.movie_ids_to_tag:
+        radarr.add_tags(plan.movie_ids_to_tag, [tags[SOURCE_TAG]])
+        log.info("Tagged %d movies with %s", len(plan.movie_ids_to_tag), SOURCE_TAG)
+    return rejected
+
+
+def run(cfg: Config, radarr: Radarr, csv_path: str, unmatched_path: str) -> int:
     try:
         version = radarr.ping()
     except requests.RequestException as e:
@@ -146,80 +273,34 @@ def run(cfg: Config, csv_path: str, unmatched_path: str) -> int:
         rows = rows[: cfg.limit]
     log.info("Loaded %d rows from %s", len(rows), csv_path)
 
-    existing = radarr.existing_tmdb_ids()
-    log.info("Radarr already has %d movies", len(existing))
+    in_radarr = radarr.movies_by_tmdb_id()
+    log.info("Radarr already has %d movies", len(in_radarr))
 
-    added = skipped = present = unmatched = 0
-    unmatched_rows: list[dict] = []
-
-    for i, row in enumerate(rows, 1):
-        title = (row.get("Name") or "").strip().strip('"')
-        year = parse_year(row.get("Year", ""))
-        if not title:
-            continue
-        term = f"{title} {year}" if year else title
-        prefix = f"[{i}/{len(rows)}] {term}"
-
-        try:
-            results = radarr.lookup(term)
-        except requests.RequestException as e:
-            log.warning("%s -> lookup failed: %s", prefix, e)
-            unmatched += 1
-            unmatched_rows.append({**row, "reason": "lookup_error"})
-            continue
-
-        movie = pick_best_match(results, year)
-        if not movie:
-            log.info("%s -> no confident match (maybe TV/miniseries?)", prefix)
-            unmatched += 1
-            unmatched_rows.append({**row, "reason": "no_match"})
-            continue
-
-        if movie["tmdbId"] in existing:
-            log.info("%s -> already in Radarr", prefix)
-            present += 1
-            continue
-
-        if cfg.dry_run:
-            log.info(
-                "%s -> WOULD ADD: %s (%s) tmdb=%s",
-                prefix,
-                movie["title"],
-                movie.get("year"),
-                movie["tmdbId"],
-            )
-            added += 1
-            existing.add(movie["tmdbId"])  # avoid dup-counting within the run
-            continue
-
-        result = radarr.add_movie(movie, cfg)
-        if result:
-            log.info("%s -> ADDED: %s (%s)", prefix, result.get("title"), result.get("year"))
-            added += 1
-            existing.add(movie["tmdbId"])
-        else:
-            log.info("%s -> skipped (already exists / rejected)", prefix)
-            skipped += 1
-
+    matches, unmatched_rows = resolve(radarr, rows)
     if unmatched_rows:
-        fieldnames = list(unmatched_rows[0].keys())
         with open(unmatched_path, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w = csv.DictWriter(f, fieldnames=list(unmatched_rows[0].keys()))
             w.writeheader()
             w.writerows(unmatched_rows)
         log.info(
             "Wrote %d unmatched rows to %s (review by hand)", len(unmatched_rows), unmatched_path
         )
 
-    verb = "would add" if cfg.dry_run else "added"
+    plan = build_plan(matches, in_radarr, radarr.tag_ids(), cfg.backfill_tags, date.today())
+    present = sum(t in in_radarr for t in matches)
     log.info(
-        "Done. %s=%d, already_present=%d, skipped=%d, unmatched=%d",
-        verb,
-        added,
+        "Plan: matched=%d, already_present=%d, to_add=%d, to_tag=%d, unmatched=%d",
+        len(matches),
         present,
-        skipped,
-        unmatched,
+        len(plan.movies_to_add),
+        len(plan.movie_ids_to_tag),
+        len(unmatched_rows),
     )
+    if cfg.dry_run:
+        log_plan(plan)
+    else:
+        rejected = apply(radarr, plan, cfg)
+        log.info("Done. added=%d, rejected=%d", len(plan.movies_to_add) - rejected, rejected)
     return 0
 
 
@@ -251,6 +332,14 @@ def main() -> int:
     p.add_argument("--limit", type=int, default=None, help="Only process the first N rows")
     p.add_argument("--dry-run", action="store_true", help="Report actions without adding anything")
     p.add_argument(
+        "--backfill-tags",
+        action="store_true",
+        help=(
+            f"Backfill-only mode: add the {SOURCE_TAG} tag to movies already in Radarr "
+            "that appear in the CSV, and add no new movies"
+        ),
+    )
+    p.add_argument(
         "--unmatched-csv",
         default=None,
         help="Where to write unmatched rows (default: <csv>.unmatched.csv)",
@@ -278,9 +367,11 @@ def main() -> int:
         sleep=args.sleep,
         dry_run=args.dry_run,
         limit=args.limit,
+        backfill_tags=args.backfill_tags,
     )
     unmatched_path = args.unmatched_csv or (args.csv.rsplit(".", 1)[0] + ".unmatched.csv")
-    return run(cfg, args.csv, unmatched_path)
+    radarr = Radarr(cfg.radarr_url, cfg.api_key, sleep=cfg.sleep)
+    return run(cfg, radarr, args.csv, unmatched_path)
 
 
 if __name__ == "__main__":
