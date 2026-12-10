@@ -139,6 +139,38 @@ services:
     restart: unless-stopped
     networks: [media-net]
 
+  # ── Drive uploader: imported movies -> Google Drive, then frees local space ──
+  #  Runs scripts/drive_sync.py every DRIVE_SYNC_EVERY seconds. It mounts the same
+  #  /data as everything else (one mount, see top of file) because it deletes the
+  #  library folder after a verified upload. Needs a one-time `rclone config`;
+  #  see scripts/README.md. Radarr keeps freed movies listed as downloaded.
+  uploader:
+    build: ./docker/uploader
+    container_name: media-stack-uploader
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=${RADARR_API_KEY}
+      - QBIT_URL=http://qbittorrent:8080
+      - QBIT_USERNAME=${QBIT_USERNAME:-admin}
+      - QBIT_PASSWORD=${QBIT_PASSWORD}
+      - DRIVE_DEST=${DRIVE_DEST:-gdrive:Filmes}
+      - DRIVE_SYNC_MODE=${DRIVE_SYNC_MODE:-apagar}
+      - SEED_RATIO=${SEED_RATIO:-1.0}
+      - SEED_DAYS=${SEED_DAYS:-7}
+      - AUTO_SEEDERS=${AUTO_SEEDERS:-50}
+      - RCLONE_CONFIG=/config/rclone.conf
+      - XDG_CACHE_HOME=/tmp
+    volumes:
+      - ${CONFIG_ROOT:-./config}/uploader:/config   # rclone.conf
+      - ${DATA_ROOT:-./data}:/data
+      - ./scripts:/app:ro
+    command: ["python", "/app/drive_sync.py", "--every", "${DRIVE_SYNC_EVERY:-900}"]
+    depends_on: [radarr, qbittorrent]
+    restart: unless-stopped
+    networks: [media-net]
+
 networks:
   media-net:
     driver: bridge

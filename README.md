@@ -22,6 +22,7 @@ twice and your torrents keep seeding.
 | **Lidarr** | Music automation | `lscr.io/linuxserver/lidarr` | http://localhost:8686 |
 | **Jellyfin** | Media server / frontend | `lscr.io/linuxserver/jellyfin` | http://localhost:8096 |
 | **FlareSolverr** | Cloudflare solver for protected public indexers | `ghcr.io/flaresolverr/flaresolverr` | http://localhost:8191 |
+| **Uploader** | Sends imported movies to Google Drive, then frees local space | built from `docker/uploader` | (no UI) |
 
 All services share a private Docker bridge network `media-net` and reach each
 other by name (e.g. Prowlarr → `http://flaresolverr:8191`). Containers are named
@@ -180,6 +181,11 @@ paths, not host paths:
 - **`scripts/import_letterboxd_to_radarr.py`** — bulk-import a Letterboxd
   watchlist into Radarr (with `--dry-run`, matching, and an unmatched-items
   report). See **[scripts/README.md](scripts/README.md)**.
+- **`scripts/drive_sync.py`** — runs in the `uploader` service: uploads each
+  imported movie to Google Drive with rclone, then frees the local copy
+  (right away, after seeding, or depending on how popular the torrent is).
+  Radarr keeps listing the movie as downloaded. See
+  **[scripts/README.md](scripts/README.md#drive_syncpy)**.
 
 ## Configuration & data are **not** in git
 
