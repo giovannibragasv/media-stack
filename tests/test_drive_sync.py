@@ -1,11 +1,13 @@
 """drive_sync tests. Radarr and qBittorrent are faked at the HTTP session, so the real clients run."""
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 from urllib.parse import urlsplit
 
 import requests
@@ -114,6 +116,31 @@ class FakeServers:
         raise AssertionError(f"unexpected qBittorrent call {method} {path}")
 
 
+class FakeDrive:
+    """Drive as folder names (None: unlistable), each holding files[name] or one small film;
+    uploads are recorded, not made."""
+
+    def __init__(self, folders=frozenset(), files=None, upload_code=0):
+        self.names = folders
+        self.files = files if files is not None else {}
+        self.upload_code = upload_code
+        self.uploads = []
+
+    def listing(self):
+        if self.names is None:
+            raise ds.DriveError("couldn't list gdrive:Filmes")
+        return {
+            d.casefold(): ds.DriveFolder(d, *self.files.get(d, ("film.mkv", 1))) for d in self.names
+        }
+
+    def upload(self, folder):
+        self.uploads.append(folder.name)
+        if self.upload_code == ds.RCLONE_FATAL:
+            raise ds.DriveLimitReached("limit")
+        if self.upload_code:
+            raise ds.DriveError(f"upload failed (rclone exit {self.upload_code})")
+
+
 def torrent(seeders=5, ratio=0.2, seeding_time=100):
     return {"num_complete": seeders, "ratio": ratio, "seeding_time": seeding_time}
 
@@ -122,7 +149,6 @@ class Harness(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp()) / "movies"
         self.root.mkdir()
-        self.uploads = []
         self.drive_files = {}
 
     def movie(self, mid, title, on_disk=True, added=OLD, tags=()):
@@ -151,17 +177,12 @@ class Harness(unittest.TestCase):
             dry_run=dry_run,
         )
 
-        def upload(folder, dest):
-            self.uploads.append(folder.name)
-            return upload_code
-
+        self.drive = FakeDrive(drive, self.drive_files, upload_code)
         return ds.Sync(
             cfg,
             ds.Radarr(cfg.radarr_url, cfg.radarr_key, session=server),
             ds.QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass, session=server),
-            upload=upload,
-            list_drive=lambda dest: None if drive is None else {d.casefold(): d for d in drive},
-            drive_movie_file=lambda path: self.drive_files.get(path),
+            self.drive,
             library_root=self.root,
         )
 
@@ -199,7 +220,7 @@ class Pass(Harness):
             torrents={"abc": torrent()},
         )
         out = self.sync(server).run_pass(NOW)
-        self.assertEqual(self.uploads, ["Mirror (1975)"])
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
         self.assertEqual(server.deleted_torrents, ["abc"])
         self.assertFalse(self.exists("Mirror (1975)"))
         self.assertEqual(server.unmonitored, [1])
@@ -216,7 +237,7 @@ class Pass(Harness):
         sync = self.sync(server)
         sync.run_pass(NOW)
         out = sync.run_pass(NOW)
-        self.assertEqual(self.uploads, ["Happiness (1998)"] * 2)  # copy+check is idempotent
+        self.assertEqual(self.drive.uploads, ["Happiness (1998)"] * 2)  # copy+check is idempotent
         self.assertEqual(server.deleted_torrents, [])
         self.assertTrue(self.exists("Happiness (1998)"))
         self.assertEqual(out[ds.Outcome.KEPT], 1)
@@ -249,12 +270,12 @@ class Pass(Harness):
     def test_fatal_rclone_error_stops_the_pass(self):
         server = FakeServers([self.movie(1, "A (2001)"), self.movie(2, "B (2002)")])
         self.sync(server, upload_code=ds.RCLONE_FATAL).run_pass(NOW)
-        self.assertEqual(self.uploads, ["A (2001)"])
+        self.assertEqual(self.drive.uploads, ["A (2001)"])
 
     def test_fresh_import_waits(self):
         fresh = self.movie(1, "Primetime (2026)", added=(NOW - timedelta(minutes=2)).isoformat())
         out = self.sync(FakeServers([fresh])).run_pass(NOW)
-        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.drive.uploads, [])
         self.assertEqual(out[ds.Outcome.WAITING], 1)
 
     def test_gone_from_disk_but_on_drive_stays_downloaded(self):
@@ -275,9 +296,9 @@ class Pass(Harness):
         server = FakeServers(
             [self.movie(1, "Mirror (1975)"), self.movie(2, "Gone (2000)", on_disk=False)]
         )
-        out = self.sync(server, drive=None).run_pass(NOW)
-        self.assertEqual((self.uploads, server.deleted_files, server.tags), ([], [], {}))
-        self.assertEqual(out, {})
+        with self.assertRaises(ds.DriveError):
+            self.sync(server, drive=None).run_pass(NOW)
+        self.assertEqual((self.drive.uploads, server.deleted_files, server.tags), ([], [], {}))
 
     def test_one_bad_movie_doesnt_stop_the_others(self):
         outside = self.movie(1, "Evil (2000)")
@@ -296,7 +317,7 @@ class Pass(Harness):
             torrents={"abc": torrent()},
         )
         self.sync(server, dry_run=True).run_pass(NOW)
-        self.assertEqual(self.uploads, [])
+        self.assertEqual(self.drive.uploads, [])
         self.assertEqual(
             (server.deleted_torrents, server.deleted_files, server.unmonitored, server.tags),
             ([], [], [], {}),
@@ -327,7 +348,7 @@ class Adopt(Harness):
 
     def test_on_drive_but_missing_becomes_downloaded(self):
         server = FakeServers([self.missing(1, "Mirror (1975)")])
-        self.drive_files["gdrive:Filmes/MIRROR (1975)"] = ("Mirror.1975.mkv", 4_696_594_537)
+        self.drive_files["MIRROR (1975)"] = ("Mirror.1975.mkv", 4_696_594_537)
         out = self.sync(server, drive={"MIRROR (1975)"}).run_pass(NOW)
         self.assertEqual(server.seen_on_rescan, [("Mirror.1975.mkv", 4_696_594_537)])
         self.assertTrue(server.movies[0]["hasFile"])
@@ -335,9 +356,15 @@ class Adopt(Harness):
         self.assertFalse(self.exists("Mirror (1975)"))  # the stand-in is gone
         self.assertEqual(out[ds.Outcome.ADOPTED], 1)
 
+    def test_a_film_in_a_subfolder_gets_a_stand_in_beside_it(self):
+        server = FakeServers([self.missing(1, "Stalker (1979)")])
+        self.drive_files["Stalker (1979)"] = ("CD1/Stalker.mkv", 700)
+        self.sync(server, drive={"Stalker (1979)"}).run_pass(NOW)
+        self.assertEqual(server.seen_on_rescan, [("Stalker.mkv", 700)])
+
     def test_then_it_stays_downloaded(self):
         server = FakeServers([self.missing(1, "Mirror (1975)")])
-        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        self.drive_files["Mirror (1975)"] = ("m.mkv", 10)
         sync = self.sync(server, drive={"Mirror (1975)"})
         sync.run_pass(NOW)
         out = sync.run_pass(NOW)
@@ -350,7 +377,7 @@ class Adopt(Harness):
 
     def test_radarr_refusing_the_stand_in_is_a_failure_with_nothing_left(self):
         server = FakeServers([self.missing(1, "Mirror (1975)")], accepts=False)
-        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        self.drive_files["Mirror (1975)"] = ("m.mkv", 10)
         out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
         self.assertEqual((out[ds.Outcome.FAILED], server.unmonitored), (1, []))
         self.assertFalse(self.exists("Mirror (1975)"))
@@ -359,7 +386,7 @@ class Adopt(Harness):
         movie = self.missing(1, "Mirror (1975)")
         (self.root / "Mirror (1975)").mkdir()
         (self.root / "Mirror (1975)" / "partial.mkv").write_bytes(b"x")
-        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        self.drive_files["Mirror (1975)"] = ("m.mkv", 10)
         out = self.sync(FakeServers([movie]), drive={"Mirror (1975)"}).run_pass(NOW)
         self.assertEqual(out[ds.Outcome.FAILED], 1)
         self.assertTrue((self.root / "Mirror (1975)" / "partial.mkv").exists())
@@ -371,7 +398,7 @@ class Adopt(Harness):
 
     def test_dry_run_only_says_so(self):
         server = FakeServers([self.missing(1, "Mirror (1975)")])
-        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        self.drive_files["Mirror (1975)"] = ("m.mkv", 10)
         self.sync(server, drive={"Mirror (1975)"}, dry_run=True).run_pass(NOW)
         self.assertEqual((server.seen_on_rescan, self.exists("Mirror (1975)")), ([], False))
 
@@ -401,6 +428,41 @@ class QbitSession(unittest.TestCase):
                 return super().qbit(method, path, params, data)
 
         self.assertIsNone(self.client(V4()).torrent("H"))
+
+
+class Listing(unittest.TestCase):
+    def listing(self, returncode=0, files=()):
+        out = subprocess.CompletedProcess([], returncode, json.dumps(files), "boom")
+        with mock.patch.object(ds.subprocess, "run", return_value=out):
+            return ds.Drive("gdrive:Filmes/").listing()
+
+    def test_biggest_file_per_folder_by_casefold(self):
+        found = self.listing(
+            files=[
+                {"Path": "Mirror (1975)/Mirror.mkv", "Size": 900},
+                {"Path": "Mirror (1975)/Mirror.srt", "Size": 9},
+                {"Path": "Mirror (1975)/Extras/making-of.mkv", "Size": 5000},
+                {"Path": "loose.txt", "Size": 1},
+            ]
+        )
+        self.assertEqual(
+            found, {"mirror (1975)": ds.DriveFolder("Mirror (1975)", "Mirror.mkv", 900)}
+        )
+
+    def test_a_folder_with_only_nested_files_still_counts(self):
+        found = self.listing(files=[{"Path": "Stalker (1979)/CD1/Stalker.mkv", "Size": 700}])
+        self.assertEqual(
+            found, {"stalker (1979)": ds.DriveFolder("Stalker (1979)", "CD1/Stalker.mkv", 700)}
+        )
+
+    def test_missing_rclone_is_a_drive_error(self):
+        no_rclone = mock.patch.object(ds.subprocess, "run", side_effect=FileNotFoundError("rclone"))
+        with no_rclone, self.assertRaises(ds.DriveError):
+            ds.Drive("gdrive:Filmes").listing()
+
+    def test_a_failed_listing_raises(self):
+        with self.assertRaises(ds.DriveError):
+            self.listing(returncode=3)
 
 
 class FreeLocal(unittest.TestCase):
