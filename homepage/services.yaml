@@ -47,6 +47,33 @@
         icon: bazarr.svg
         href: http://{{HOMEPAGE_VAR_HOST}}:{{HOMEPAGE_VAR_BAZARR_PORT}}
         siteMonitor: http://bazarr:6767
+    - Uploader:
+        icon: google-drive.svg
+        description: Imported movies -> Google Drive
+        widget:
+          type: customapi
+          url: http://uploader:8000/
+          refreshInterval: 60000
+          display: list
+          mappings:
+            - field: on_drive
+              label: On Drive
+              format: number
+            - field: waiting
+              label: Waiting
+              format: number
+            - field: failed
+              label: Failed
+              format: number
+            - field: drive_free_gb
+              label: Free GB
+              format: number
+            - field: last_pass
+              label: Last pass
+              format: relativeDate
+            - field: error
+              label: Error
+              format: text
 
 - Watch:
     - Jellyfin:
