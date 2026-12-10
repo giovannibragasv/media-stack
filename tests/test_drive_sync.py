@@ -128,6 +128,8 @@ class FakeDrive:
         self.files = files if files is not None else {}
         self.upload_code = upload_code
         self.uploads = []
+        self.downloads = []
+        self.download_code = 0
 
     def listing(self):
         if self.names is None:
@@ -145,6 +147,13 @@ class FakeDrive:
             raise ds.DriveLimitReached("limit")
         if self.upload_code:
             raise ds.DriveError(f"upload failed (rclone exit {self.upload_code})")
+
+    def download(self, folder_name, folder):
+        self.downloads.append(folder_name)
+        if self.download_code:
+            raise ds.DriveError(f"copying failed (rclone exit {self.download_code})")
+        folder.mkdir(exist_ok=True)
+        (folder / self.files.get(folder_name, ("film.mkv", 1))[0]).write_bytes(b"x")
 
 
 def torrent(seeders=5, ratio=0.2, seeding_time=100):
@@ -351,7 +360,7 @@ class Pass(Harness):
         sync = self.sync(server)
         sync.run_pass(NOW)
         sync.run_pass(NOW)
-        self.assertEqual(sorted(server.tags.values()), ["apagar", "auto", "semear"])
+        self.assertEqual(sorted(server.tags.values()), ["apagar", "auto", "local", "semear"])
         self.assertEqual(server.mm["rescanAfterRefresh"], "never")
 
 
@@ -540,6 +549,82 @@ class SubtitleWait(Harness):
         server = FakeServers([self.movie(1, "Mirror (1975)")])
         self.sync(server).run_pass(NOW)
         self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
+
+
+class LocalTag(Harness):
+    """Tag `local` (id 7): keep the film on disk, bringing it back from Drive if it was freed."""
+
+    TAGS = types.MappingProxyType({7: "local"})
+
+    def freed(self, mid, title, tags=(7,)):
+        movie = self.movie(mid, title, on_disk=False, tags=tags)
+        self.drive_files[title] = ("film.mkv", 1)
+        return movie
+
+    def test_freed_film_comes_back_and_radarr_rescans_it(self):
+        server = FakeServers([self.freed(1, "Mirror (1975)")], tags=self.TAGS)
+        out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.RESTORED], 1)
+        self.assertEqual(self.drive.downloads, ["Mirror (1975)"])
+        self.assertTrue((self.root / "Mirror (1975)" / "film.mkv").exists())
+        self.assertEqual(server.seen_on_rescan, [("film.mkv", 1)])
+
+    def test_then_it_stays_on_disk_and_on_drive(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)", tags=(7,))], tags=self.TAGS)
+        out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.KEPT], 1)
+        self.assertTrue(self.exists("Mirror (1975)"))
+        self.assertEqual(server.unmonitored, [])
+
+    def test_removing_the_tag_frees_it_again(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)", tags=())], tags=self.TAGS)
+        out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.FREED], 1)
+        self.assertFalse(self.exists("Mirror (1975)"))
+
+    def test_beats_semear_and_apagar_tags(self):
+        tags = {7: "local", 8: "apagar"}
+        server = FakeServers([self.movie(1, "Mirror (1975)", tags=(7, 8))], tags=tags)
+        self.assertEqual(
+            self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)[ds.Outcome.KEPT], 1
+        )
+
+    def test_a_film_radarr_has_no_file_for_comes_back_too(self):
+        movie = {"id": 1, "hasFile": False, "path": str(self.root / "Mirror (1975)"), "tags": [7]}
+        self.drive_files["Mirror (1975)"] = ("film.mkv", 1)
+        server = FakeServers([movie], tags=self.TAGS)
+        out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.RESTORED], 1)
+        self.assertTrue(server.movies[0]["hasFile"])
+
+    def test_a_failed_download_is_a_failure_and_radarr_is_not_rescanned(self):
+        server = FakeServers([self.freed(1, "Mirror (1975)")], tags=self.TAGS)
+        sync = self.sync(server, drive={"Mirror (1975)"})
+        self.drive.download_code = 1
+        out = sync.run_pass(NOW)
+        self.assertEqual((out[ds.Outcome.FAILED], server.seen_on_rescan), (1, []))
+
+    def test_radarr_pointing_at_another_file_is_a_failure(self):
+        server = FakeServers([self.freed(1, "Mirror (1975)")], tags=self.TAGS, accepts=False)
+        self.drive_files["Mirror (1975)"] = ("Mirror.mkv", 1)  # Radarr's record says film.mkv
+        with self.assertLogs("drive_sync", "ERROR"):
+            out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.FAILED], 1)
+
+    def test_untagged_freed_film_stays_on_drive(self):
+        server = FakeServers([self.freed(1, "Mirror (1975)", tags=())], tags=self.TAGS)
+        out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual((out[ds.Outcome.ON_DRIVE], self.drive.downloads), (1, []))
+
+    def test_dry_run_brings_nothing_back(self):
+        server = FakeServers([self.freed(1, "Mirror (1975)")], tags=self.TAGS)
+        self.sync(server, drive={"Mirror (1975)"}, dry_run=True).run_pass(NOW)
+        self.assertEqual(self.drive.downloads, [])
+
+    def test_local_is_not_a_default_mode(self):
+        env = {"RADARR_API_KEY": "k", "DRIVE_SYNC_MODE": "local"}
+        with mock.patch.dict(ds.os.environ, env, clear=True), self.assertRaises(SystemExit):
+            ds.config_from_env(False)
 
 
 class Adopt(Harness):

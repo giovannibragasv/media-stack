@@ -13,6 +13,9 @@ Each pass, for every Radarr movie with a file:
                otherwise behave like semear
     DRIVE_SYNC_MODE is the default; a Radarr tag `apagar`, `semear` or `auto`
     on a movie overrides it. The tags are created if missing.
+    The tag `local` (never a default) beats them all: the film is uploaded but
+    stays on disk, and one already freed is copied back from Drive and rescanned.
+    Remove the tag and the next pass frees it as usual.
   - File gone from disk but its folder is on Drive: nothing to do, it lives there.
   - No file in Radarr, but its folder is on Drive (put there by hand): Radarr is
     shown a stand-in file with the Drive file's name and size (sparse: it takes
@@ -72,14 +75,16 @@ class Mode(StrEnum):
     APAGAR = "apagar"
     SEMEAR = "semear"
     AUTO = "auto"
+    LOCAL = "local"  # tag only: keep the film on disk, bringing it back from Drive if needed
 
 
 # When a movie carries several mode tags, the one that deletes least wins.
-MODE_PRIORITY = (Mode.SEMEAR, Mode.AUTO, Mode.APAGAR)
+MODE_PRIORITY = (Mode.LOCAL, Mode.SEMEAR, Mode.AUTO, Mode.APAGAR)
 
 
 class Outcome(StrEnum):
     ADOPTED = "adopted"
+    RESTORED = "restored"
     FREED = "freed"
     KEPT = "kept"
     ON_DRIVE = "on_drive"
@@ -92,7 +97,13 @@ class Outcome(StrEnum):
 
 # The Homepage tile's numbers, and which outcomes each one counts.
 TILE_COUNTS = {
-    "on_drive": (Outcome.ON_DRIVE, Outcome.FREED, Outcome.KEPT, Outcome.ADOPTED),
+    "on_drive": (
+        Outcome.ON_DRIVE,
+        Outcome.FREED,
+        Outcome.KEPT,
+        Outcome.ADOPTED,
+        Outcome.RESTORED,
+    ),
     "waiting": (Outcome.WAITING, Outcome.NO_SPACE),
     "failed": (Outcome.FAILED, Outcome.STOP),
 }
@@ -155,6 +166,8 @@ def resolve_mode(tag_labels: set[str], default: Mode) -> Mode:
 
 def should_free(mode: Mode, torrent: Torrent | None, seed: SeedPolicy) -> tuple[bool, str]:
     """Whether the local copy can go now that the film is verified on Drive."""
+    if mode is Mode.LOCAL:
+        return False, "tag local"
     if torrent is None:
         return True, "no torrent to seed"
     if mode is Mode.APAGAR:
@@ -207,8 +220,11 @@ class Radarr:
     def delete_file(self, file_id: int) -> None:
         self._req("DELETE", f"/moviefile/{file_id}")
 
+    def movie(self, movie_id: int) -> dict:
+        return self._req("GET", f"/movie/{movie_id}")
+
     def has_file(self, movie_id: int) -> bool:
-        return self._req("GET", f"/movie/{movie_id}")["hasFile"]
+        return self.movie(movie_id)["hasFile"]
 
     def rescan(self, movie_id: int, timeout: float = 120) -> None:
         """Make Radarr scan one movie folder now, and wait until it has."""
@@ -362,36 +378,32 @@ class Drive:
 
     def upload(self, folder: Path) -> None:
         """Copy one movie folder to Drive and verify it."""
-        target = self.path(folder.name)
-        # --size-only: a film already on Drive (uploaded by hand) has another mtime but is the same file.
-        copy = subprocess.run(
-            [
-                "rclone",
-                "copy",
-                str(folder),
-                target,
-                "--size-only",
-                "--drive-stop-on-upload-limit",
-                "--transfers",
-                "2",
-                "--stats-one-line",
-                "--stats",
-                "1m",
-                "-v",
-            ],
-            check=False,
+        rclone_copy_verified(str(folder), self.path(folder.name), "--drive-stop-on-upload-limit")
+
+    def download(self, folder_name: str, folder: Path) -> None:
+        """Copy a movie folder back from Drive and verify it."""
+        rclone_copy_verified(self.path(folder_name), str(folder))
+
+
+def rclone_copy_verified(source: str, target: str, *extra: str) -> None:
+    """rclone copy, then check that every source file arrived; DriveError if either fails."""
+    # --size-only: a film already on Drive (uploaded by hand) has another mtime but is the same file.
+    copy = subprocess.run(
+        ["rclone", "copy", source, target, "--size-only", *extra, "--transfers", "2"]
+        + ["--stats-one-line", "--stats", "1m", "-v"],
+        check=False,
+    )
+    if copy.returncode == RCLONE_FATAL:
+        raise DriveLimitReached(f"rclone gave up copying {source}")
+    if copy.returncode != 0:
+        raise DriveError(f"copying {source} failed (rclone exit {copy.returncode})")
+    check = subprocess.run(
+        ["rclone", "check", source, target, "--one-way", "--size-only"], check=False
+    )
+    if check.returncode != 0:
+        raise DriveError(
+            f"the copy of {source} doesn't match (rclone check exit {check.returncode})"
         )
-        if copy.returncode == RCLONE_FATAL:
-            raise DriveLimitReached(f"rclone stopped uploading {folder.name}")
-        if copy.returncode != 0:
-            raise DriveError(f"upload failed (rclone exit {copy.returncode})")
-        check = subprocess.run(
-            ["rclone", "check", str(folder), target, "--one-way", "--size-only"], check=False
-        )
-        if check.returncode != 0:
-            raise DriveError(
-                f"the copy on Drive doesn't match (rclone check exit {check.returncode})"
-            )
 
 
 def folder_bytes(folder: Path) -> int:
@@ -443,17 +455,13 @@ class Sync:
         outcomes = Counter()
         for movie in self.radarr.movies():
             drive_copy = on_drive.get(Path(movie["path"]).name.casefold())
-            has_file = movie.get("hasFile") and movie.get("movieFile")
-            if not has_file and not drive_copy:
-                continue
             try:
-                if has_file:
-                    outcome = self.sync_downloaded(movie, tags, drive_copy, now)
-                else:
-                    outcome = self.adopt(movie, drive_copy)
+                outcome = self.sync_movie(movie, tags, drive_copy, now)
             except (requests.RequestException, RuntimeError, OSError) as e:
                 log.error("%s: failed, will retry next pass: %s", Path(movie["path"]).name, e)
                 outcome = Outcome.FAILED
+            if outcome is None:
+                continue
             outcomes[outcome.value] += 1  # plain strings, for readable logs
             if outcome is Outcome.STOP:
                 log.warning(
@@ -484,6 +492,24 @@ class Sync:
             )
         return self.radarr.tags()
 
+    def mode_of(self, movie: dict, tags: dict[int, str]) -> Mode:
+        return resolve_mode({tags.get(t, "") for t in movie.get("tags", [])}, self.cfg.mode)
+
+    def sync_movie(
+        self, movie: dict, tags: dict[int, str], drive_copy: DriveFolder | None, now: datetime
+    ) -> Outcome | None:
+        """Pick the step by where the film is: on disk, on Drive, or neither (None: nothing to do)."""
+        has_file = movie.get("hasFile") and movie.get("movieFile")
+        if not has_file and not drive_copy:
+            return None  # not downloaded yet: Radarr's business
+        if has_file and (Path(movie["path"]) / movie["movieFile"]["relativePath"]).exists():
+            return self.sync_downloaded(movie, tags, drive_copy, now)
+        if drive_copy and self.mode_of(movie, tags) is Mode.LOCAL:
+            return self.restore(movie, drive_copy)
+        if not has_file:
+            return self.adopt(movie, drive_copy)
+        return self.settle_gone(movie, drive_copy)
+
     def adopt(self, movie: dict, drive_copy: DriveFolder) -> Outcome:
         """A movie on Drive that Radarr calls missing: show Radarr a stand-in file so it lists it as downloaded.
 
@@ -509,13 +535,26 @@ class Sync:
         self.act(f"list {folder.name} as downloaded in Radarr (it's on Drive)", show_radarr)
         return Outcome.ADOPTED
 
+    def restore(self, movie: dict, drive_copy: DriveFolder) -> Outcome:
+        """Copy a movie back from Drive into its Radarr folder and rescan it (tag `local`)."""
+        folder = library_folder(movie["path"], self.library_root)
+
+        def bring_back():
+            self.drive.download(drive_copy.name, folder)
+            self.radarr.rescan(movie["id"])
+            # A freed film keeps hasFile, so check that Radarr's file is the one now on disk.
+            record = self.radarr.movie(movie["id"]).get("movieFile")
+            if not record or not (folder / record["relativePath"]).exists():
+                raise RuntimeError("Radarr didn't import the film brought back from Drive")
+
+        self.act(f"bring {folder.name} back from Drive (tag '{Mode.LOCAL}')", bring_back)
+        return Outcome.RESTORED
+
     def sync_downloaded(
         self, movie: dict, tags: dict[int, str], drive_copy: DriveFolder | None, now: datetime
     ) -> Outcome:
-        """A movie Radarr has a file for: upload it, then free or keep the local copy."""
+        """A movie whose file is on disk: upload it, then free or keep the local copy."""
         folder = Path(movie["path"])
-        if not (folder / movie["movieFile"]["relativePath"]).exists():
-            return self.settle_gone(movie, drive_copy)
         # Bytes still to upload: for a film already on Drive, only what's beside it (subtitles).
         size = max(0, folder_bytes(folder) - (drive_copy.size if drive_copy else 0))
         # Each step returns an Outcome to stop here, or None to go on (every Outcome is truthy).
@@ -589,7 +628,7 @@ class Sync:
     def settle_local(self, movie: dict, tags: dict[int, str]) -> Outcome:
         """The film is verified on Drive: free the local copy, or keep it seeding."""
         folder, title = Path(movie["path"]), Path(movie["path"]).name
-        mode = resolve_mode({tags.get(t, "") for t in movie.get("tags", [])}, self.cfg.mode)
+        mode = self.mode_of(movie, tags)
         info_hash = self.radarr.download_id(movie["id"])
         torrent = self.qbit.torrent(info_hash) if info_hash else None
         free, why = should_free(mode, torrent, self.cfg.seed)
@@ -675,10 +714,9 @@ def config_from_env(dry_run: bool) -> Config:
     def env(key: str, default: str = "") -> str:
         return os.environ.get(key) or default  # compose passes an unset variable as ""
 
-    try:
-        mode = Mode(env("DRIVE_SYNC_MODE", "apagar"))
-    except ValueError:
-        raise SystemExit(f"DRIVE_SYNC_MODE must be one of {[m.value for m in Mode]}") from None
+    defaults = [m.value for m in Mode if m is not Mode.LOCAL]
+    if (mode := env("DRIVE_SYNC_MODE", "apagar")) not in defaults:
+        raise SystemExit(f"DRIVE_SYNC_MODE must be one of {defaults}")
     if not env("RADARR_API_KEY"):
         raise SystemExit("RADARR_API_KEY is not set")
     return Config(
@@ -688,7 +726,7 @@ def config_from_env(dry_run: bool) -> Config:
         qbit_user=env("QBIT_USERNAME", "admin"),
         qbit_pass=env("QBIT_PASSWORD"),
         dest=env("DRIVE_DEST", "gdrive:Filmes"),
-        mode=mode,
+        mode=Mode(mode),
         seed=SeedPolicy(
             ratio=float(env("SEED_RATIO", "1.0")),
             days=float(env("SEED_DAYS", "7")),
