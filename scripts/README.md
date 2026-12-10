@@ -132,6 +132,25 @@ curl -s -H "X-Api-Key: $RADARR_API_KEY" http://localhost:7878/api/v3/qualityprof
 > Note: `--root-folder` uses the in-container path (`/data/movies`), because
 > that's how Radarr sees the filesystem — not the host path.
 
+## `watchlist_sync.py`
+
+Runs in the `watchlist` service, once a day. Drop a new Letterboxd export into
+`scripts/watchlists/` (the unzipped folder is fine) and the next pass runs the
+importer above on its `watchlist.csv`, so new films reach Radarr with the
+`src-letterboxd` and `wl-YYYY-MM` tags. Only CSVs with "watchlist" in the name
+are read, so the export's diary, ratings and watched files never become adds.
+Each export is the whole watchlist, so only the newest one counts, and it is
+imported again only when its content changes. Until `WATCHLIST_SYNC=apply` in
+`.env` (or always with `--dry-run`) it only logs what it would add
+(`docker logs media-stack-watchlist`). Unmatched rows go to
+`config/watchlist/unmatched/`. Run `scripts/bootstrap.sh` once on
+an existing install to create `config/watchlist`.
+
+Issue #26 also asked for reading the public watchlist page on letterboxd.com.
+That half is **not built**: the site answers automated requests with a
+Cloudflare 403 and has no watchlist RSS, and getting around Cloudflare's bot
+check was ruled out. Exporting by hand and dropping the file here is the way.
+
 ## `drive_sync.py`
 
 Runs inside the `uploader` service, every `DRIVE_SYNC_EVERY` seconds (15 minutes by default). Each pass:
