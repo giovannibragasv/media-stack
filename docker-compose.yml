@@ -171,6 +171,26 @@ services:
     restart: unless-stopped
     networks: [media-net]
 
+  # ── Letterboxd watchlist exports dropped in scripts/watchlists/ -> Radarr ─────
+  #  Daily. Only previews until WATCHLIST_SYNC=apply. Same image as the uploader.
+  watchlist:
+    build: ./docker/uploader
+    container_name: media-stack-watchlist
+    user: "${PUID}:${PGID}"
+    environment:
+      - TZ=${TZ}
+      - RADARR_URL=http://radarr:7878
+      - RADARR_API_KEY=${RADARR_API_KEY}
+      - RADARR_QUALITY_PROFILE_ID=${RADARR_QUALITY_PROFILE_ID:-}
+      - WATCHLIST_SYNC=${WATCHLIST_SYNC:-}
+    volumes:
+      - ${CONFIG_ROOT:-./config}/watchlist:/config
+      - ./scripts:/app:ro
+    command: ["python", "/app/watchlist_sync.py", "--every", "${WATCHLIST_SYNC_EVERY:-86400}"]
+    depends_on: [radarr]
+    restart: unless-stopped
+    networks: [media-net]
+
   # ── Subtitles for everything Radarr and Sonarr import ────────────────────────
   bazarr:
     image: lscr.io/linuxserver/bazarr:latest
