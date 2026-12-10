@@ -35,6 +35,7 @@ Usage:
     python drive_sync.py                 # do one pass
     python drive_sync.py --every 900     # keep doing it
 """
+
 from __future__ import annotations
 
 import argparse
@@ -110,6 +111,7 @@ class Torrent:
 
 # ── decisions (pure) ────────────────────────────────────────────────────────
 
+
 def resolve_mode(tag_labels: set[str], default: Mode) -> Mode:
     return next((m for m in MODE_PRIORITY if m in tag_labels), default)
 
@@ -127,10 +129,14 @@ def should_free(mode: Mode, torrent: Torrent | None, seed: SeedPolicy) -> tuple[
         return True, f"{mode}: ratio {torrent.ratio:.2f} reached {seed.ratio}"
     if days >= seed.days:
         return True, f"{mode}: seeded {days:.1f} days"
-    return False, f"{mode}: still seeding (ratio {torrent.ratio:.2f}/{seed.ratio}, {days:.1f}/{seed.days} days)"
+    return (
+        False,
+        f"{mode}: still seeding (ratio {torrent.ratio:.2f}/{seed.ratio}, {days:.1f}/{seed.days} days)",
+    )
 
 
 # ── clients ─────────────────────────────────────────────────────────────────
+
 
 class Radarr:
     def __init__(self, base_url: str, api_key: str, session=None):
@@ -169,9 +175,14 @@ class Radarr:
 
     def rescan(self, movie_id: int, timeout: float = 120) -> None:
         """Make Radarr scan one movie folder now, and wait until it has."""
-        cmd = self._req("POST", "/command", json={"name": "RescanMovie", "movieId": movie_id})  # movieIds is ignored: rescans all
+        # movieId, not movieIds: Radarr ignores movieIds and rescans the whole library.
+        cmd = self._req("POST", "/command", json={"name": "RescanMovie", "movieId": movie_id})
         deadline = time.monotonic() + timeout
-        while self._req("GET", f"/command/{cmd['id']}")["status"] not in ("completed", "failed", "aborted"):
+        while self._req("GET", f"/command/{cmd['id']}")["status"] not in (
+            "completed",
+            "failed",
+            "aborted",
+        ):
             if time.monotonic() > deadline:
                 raise RuntimeError("Radarr's rescan didn't finish in time")
             time.sleep(1)
@@ -193,8 +204,12 @@ class QBittorrent:
         self.logged_in = False
 
     def _login(self) -> None:
-        r = self.session.request("POST", self.base + "/auth/login", timeout=15,
-                                 data={"username": self.user, "password": self.password})
+        r = self.session.request(
+            "POST",
+            self.base + "/auth/login",
+            timeout=15,
+            data={"username": self.user, "password": self.password},
+        )
         # qBittorrent 5 answers 204 (or 401); 4.x answers 200 with "Ok." or "Fails.".
         if r.status_code == 401 or r.text.strip() == "Fails.":
             raise RuntimeError("qBittorrent rejected QBIT_USERNAME/QBIT_PASSWORD")
@@ -216,14 +231,20 @@ class QBittorrent:
         if not found:
             return None
         t = found[0]
-        return Torrent(seeders=t.get("num_complete", 0), ratio=t.get("ratio", 0.0),
-                       seeding_seconds=t.get("seeding_time", 0))
+        return Torrent(
+            seeders=t.get("num_complete", 0),
+            ratio=t.get("ratio", 0.0),
+            seeding_seconds=t.get("seeding_time", 0),
+        )
 
     def delete(self, info_hash: str) -> None:
-        self._req("POST", "/torrents/delete", data={"hashes": info_hash.lower(), "deleteFiles": "true"})
+        self._req(
+            "POST", "/torrents/delete", data={"hashes": info_hash.lower(), "deleteFiles": "true"}
+        )
 
 
 # ── rclone and disk ─────────────────────────────────────────────────────────
+
 
 def drive_path(dest: str, folder_name: str) -> str:
     return f"{dest.rstrip('/')}/{folder_name}"
@@ -233,16 +254,35 @@ def rclone_upload(folder: Path, dest: str) -> int:
     """Copy one movie folder to Drive and verify it. Returns rclone's exit code."""
     target = drive_path(dest, folder.name)
     # --size-only: a film already on Drive (uploaded by hand) has another mtime but is the same file.
-    copy = subprocess.run(["rclone", "copy", str(folder), target, "--size-only", "--drive-stop-on-upload-limit",
-                           "--transfers", "2", "--stats-one-line", "--stats", "1m", "-v"], check=False)
+    copy = subprocess.run(
+        [
+            "rclone",
+            "copy",
+            str(folder),
+            target,
+            "--size-only",
+            "--drive-stop-on-upload-limit",
+            "--transfers",
+            "2",
+            "--stats-one-line",
+            "--stats",
+            "1m",
+            "-v",
+        ],
+        check=False,
+    )
     if copy.returncode != 0:
         return copy.returncode
-    return subprocess.run(["rclone", "check", str(folder), target, "--one-way", "--size-only"], check=False).returncode
+    return subprocess.run(
+        ["rclone", "check", str(folder), target, "--one-way", "--size-only"], check=False
+    ).returncode
 
 
 def rclone_folders(dest: str) -> dict[str, str] | None:
     """Drive folder names keyed by their casefold, or None if Drive couldn't be listed."""
-    out = subprocess.run(["rclone", "lsf", dest, "--dirs-only"], check=False, capture_output=True, text=True)
+    out = subprocess.run(
+        ["rclone", "lsf", dest, "--dirs-only"], check=False, capture_output=True, text=True
+    )
     if out.returncode != 0:
         log.error("Couldn't list %s, so this pass does nothing: %s", dest, out.stderr.strip())
         return None
@@ -253,7 +293,9 @@ def rclone_folders(dest: str) -> dict[str, str] | None:
 
 def rclone_largest_file(path: str) -> tuple[str, int] | None:
     """Name and size of the biggest file in a Drive folder (the movie itself), if any."""
-    out = subprocess.run(["rclone", "lsjson", path, "--files-only"], check=True, capture_output=True, text=True)
+    out = subprocess.run(
+        ["rclone", "lsjson", path, "--files-only"], check=True, capture_output=True, text=True
+    )
     files = json.loads(out.stdout)
     return max(((f["Name"], f["Size"]) for f in files), key=lambda f: f[1], default=None)
 
@@ -262,11 +304,14 @@ def free_local(folder: Path, library_root: Path = LIBRARY_ROOT) -> None:
     # The path comes from Radarr's database: refuse anything that isn't one movie folder
     # directly under the library, so a bad record can never delete the library itself.
     if folder.resolve().parent != library_root.resolve():
-        raise RuntimeError(f"refusing to delete {folder}: not a folder directly under {library_root}")
+        raise RuntimeError(
+            f"refusing to delete {folder}: not a folder directly under {library_root}"
+        )
     shutil.rmtree(folder)
 
 
 # ── one pass ────────────────────────────────────────────────────────────────
+
 
 @dataclass
 class Sync:
@@ -308,8 +353,10 @@ class Sync:
                 outcome = Outcome.FAILED
             outcomes[outcome.value] += 1  # plain strings, for readable logs
             if outcome is Outcome.STOP:
-                log.warning("rclone hit a fatal error (Drive's daily upload limit, or lost access); "
-                            "stopping until the next pass")
+                log.warning(
+                    "rclone hit a fatal error (Drive's daily upload limit, or lost access); "
+                    "stopping until the next pass"
+                )
                 break
         return outcomes
 
@@ -320,7 +367,10 @@ class Sync:
             if mode not in tags.values():
                 self.act(f"create Radarr tag '{mode}'", lambda m=mode: self.radarr.create_tag(m))
         if self.radarr.rescans_folders():
-            self.act("set Radarr 'Rescan Movie Folder after Refresh' to Never", self.radarr.stop_rescanning_folders)
+            self.act(
+                "set Radarr 'Rescan Movie Folder after Refresh' to Never",
+                self.radarr.stop_rescanning_folders,
+            )
         return self.radarr.tags()
 
     def adopt(self, movie: dict, drive_name: str) -> Outcome:
@@ -331,7 +381,9 @@ class Sync:
         """
         folder = Path(movie["path"])
         if folder.parent != self.library_root:
-            raise RuntimeError(f"its Radarr path {folder} isn't directly under {self.library_root}; fix it in Radarr")
+            raise RuntimeError(
+                f"its Radarr path {folder} isn't directly under {self.library_root}; fix it in Radarr"
+            )
         if folder.exists() and any(folder.iterdir()):
             raise RuntimeError(f"{folder} has files Radarr didn't import; leaving it alone")
         found = self.drive_movie_file(drive_path(self.cfg.dest, drive_name))
@@ -350,10 +402,13 @@ class Sync:
             if not self.radarr.has_file(movie["id"]):
                 raise RuntimeError("Radarr didn't import the stand-in file")
             self.radarr.unmonitor(movie["id"])
+
         self.act(f"list {folder.name} as downloaded in Radarr (it's on Drive)", show_radarr)
         return Outcome.ADOPTED
 
-    def sync_downloaded(self, movie: dict, tags: dict[int, str], drive_name: str | None, now: datetime) -> Outcome:
+    def sync_downloaded(
+        self, movie: dict, tags: dict[int, str], drive_name: str | None, now: datetime
+    ) -> Outcome:
         """A movie Radarr has a file for: upload it, then free or keep the local copy."""
         mf, folder = movie["movieFile"], Path(movie["path"])
         title = folder.name
@@ -365,7 +420,10 @@ class Sync:
             def mark_missing():
                 self.radarr.unmonitor(movie["id"])
                 self.radarr.delete_file(mf["id"])
-            self.act(f"mark {title} missing (not on disk, not on Drive) and unmonitor it", mark_missing)
+
+            self.act(
+                f"mark {title} missing (not on disk, not on Drive) and unmonitor it", mark_missing
+            )
             return Outcome.MISSING
 
         added = datetime.fromisoformat(mf["dateAdded"])
@@ -391,16 +449,20 @@ class Sync:
             return Outcome.KEPT
 
         def free_it():
-            self.radarr.unmonitor(movie["id"])  # first, so nothing can re-grab or upgrade it in between
+            self.radarr.unmonitor(
+                movie["id"]
+            )  # first, so nothing can re-grab or upgrade it in between
             if torrent:
                 self.qbit.delete(info_hash)
             if folder.exists():
                 free_local(folder, self.library_root)
+
         self.act(f"free the local copy of {title} ({why})", free_it)
         return Outcome.FREED
 
 
 # ── cli ─────────────────────────────────────────────────────────────────────
+
 
 def config_from_env(dry_run: bool) -> Config:
     def env(key: str, default: str = "") -> str:
@@ -420,21 +482,33 @@ def config_from_env(dry_run: bool) -> Config:
         qbit_pass=env("QBIT_PASSWORD"),
         dest=env("DRIVE_DEST", "gdrive:Filmes"),
         mode=mode,
-        seed=SeedPolicy(ratio=float(env("SEED_RATIO", "1.0")), days=float(env("SEED_DAYS", "7")),
-                        auto_seeders=int(env("AUTO_SEEDERS", "50"))),
+        seed=SeedPolicy(
+            ratio=float(env("SEED_RATIO", "1.0")),
+            days=float(env("SEED_DAYS", "7")),
+            auto_seeders=int(env("AUTO_SEEDERS", "50")),
+        ),
         dry_run=dry_run,
     )
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--dry-run", action="store_true", help="only show what would change")
     p.add_argument("--every", type=int, metavar="SECONDS", help="repeat forever with this pause")
     args = p.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
-                        datefmt="%Y-%m-%d %H:%M:%S")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     cfg = config_from_env(args.dry_run)
-    sync = Sync(cfg, Radarr(cfg.radarr_url, cfg.radarr_key), QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass))
+    sync = Sync(
+        cfg,
+        Radarr(cfg.radarr_url, cfg.radarr_key),
+        QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass),
+    )
     while True:
         try:
             log.info("Pass done: %s", dict(sync.run_pass()))
