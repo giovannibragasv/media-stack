@@ -162,6 +162,20 @@ makes Radarr list it as downloaded. It writes a stand-in file with the Drive
 file's name and size (sparse, so it takes no disk), has Radarr rescan that one
 movie, deletes the stand-in and unmonitors the movie. Nothing is downloaded.
 
+**Watching what's on Drive.** Freed films aren't on disk, so Jellyfin's normal
+Movies library can't play them. Each pass keeps `/data/drive-library/` in step
+with Drive: one folder per film that's only on Drive, with a `.strm` file
+pointing at the `drive-http` service (a read-only `rclone serve http` of
+`DRIVE_DEST`). A film still on disk (seeding, or tagged `local`) has no `.strm`,
+so it isn't listed twice. If a film's file changes on Drive, its `.strm` follows.
+The pass only writes and deletes its own `.strm` files; anything Jellyfin saves
+next to them (artwork, `.nfo`) stays. In Jellyfin, add a **Movies** library with
+the folder `/data/drive-library` once.
+
+The `.strm` URLs use `http://drive-http:8080`, which only exists inside the
+Docker network. If an app can't play these films, publish `drive-http`'s port
+and set `DRIVE_HTTP_URL` in `.env` to an address the app can reach.
+
 Google limits uploads to 750 GB per day. When rclone hits that (or any other
 fatal error, such as lost access) the pass stops and the next one resumes.
 
