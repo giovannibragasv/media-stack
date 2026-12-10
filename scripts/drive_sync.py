@@ -35,7 +35,8 @@ film; the local copy stays put until there's room.
 Usage:
     python drive_sync.py --dry-run       # show what one pass would do
     python drive_sync.py                 # do one pass
-    python drive_sync.py --every 900     # keep doing it
+    python drive_sync.py --every 900     # keep doing it, and serve the last pass's
+                                         # status as JSON on :8000 (Homepage's tile)
 """
 
 from __future__ import annotations
@@ -46,12 +47,14 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import requests
@@ -83,6 +86,14 @@ class Outcome(StrEnum):
     NO_SPACE = "no_space"
     FAILED = "failed"
     STOP = "stop"
+
+
+# The Homepage tile's numbers, and which outcomes each one counts.
+TILE_COUNTS = {
+    "on_drive": (Outcome.ON_DRIVE, Outcome.FREED, Outcome.KEPT, Outcome.ADOPTED),
+    "waiting": (Outcome.WAITING, Outcome.NO_SPACE),
+    "failed": (Outcome.FAILED, Outcome.STOP),
+}
 
 
 @dataclass(frozen=True)
@@ -555,6 +566,65 @@ class Sync:
         return Outcome.FREED
 
 
+# ── status for Homepage ──────────────────────────────────────────────────────
+
+
+def pass_status(outcomes: Counter, free_bytes: int | None, when: datetime | None) -> dict:
+    """One flat JSON object per pass, the shape Homepage's customapi widget reads."""
+    return {
+        "last_pass": when and when.isoformat(timespec="seconds"),
+        **{name: sum(outcomes[o] for o in counted) for name, counted in TILE_COUNTS.items()},
+        "drive_free_gb": None if free_bytes is None else round(free_bytes / 1024**3, 1),
+        "error": None,
+    }
+
+
+class StatusServer(ThreadingHTTPServer):
+    status: dict  # what the tile reads; replaced whole after each pass
+
+
+class StatusHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps(self.server.status).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):  # Homepage polls every few seconds; keep the log readable
+        pass
+
+
+def serve_status(port: int) -> StatusServer:
+    """Serve server.status as JSON from a background thread."""
+    server = StatusServer(("", port), StatusHandler)
+    server.status = pass_status(Counter(), None, None)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def report_pass(sync: Sync, server: StatusServer | None) -> None:
+    """Run one pass, log it and publish it on the tile."""
+    try:
+        outcomes = sync.run_pass()
+    except (requests.RequestException, DriveError) as e:
+        log.error("Pass failed, will retry: %s", e)
+        if server:  # keep the last good pass's numbers; only the error is new
+            server.status = {**server.status, "error": str(e)}
+        return
+    status = pass_status(outcomes, sync.free, datetime.now(UTC))
+    log.info(
+        "Pass done: %s (tile: on Drive %d, waiting %d, failed %d)",
+        dict(outcomes),
+        status["on_drive"],
+        status["waiting"],
+        status["failed"],
+    )
+    if server:
+        server.status = status
+
+
 # ── cli ─────────────────────────────────────────────────────────────────────
 
 
@@ -605,11 +675,9 @@ def main() -> None:
         QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass),
         Drive(cfg.dest),
     )
+    server = serve_status(8000) if args.every else None
     while True:
-        try:
-            log.info("Pass done: %s", dict(sync.run_pass()))
-        except (requests.RequestException, DriveError) as e:
-            log.error("Pass failed, will retry: %s", e)
+        report_pass(sync, server)
         if not args.every:
             break
         time.sleep(args.every)
