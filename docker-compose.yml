@@ -153,6 +153,7 @@ services:
       - RADARR_URL=http://radarr:7878
       - RADARR_API_KEY=${RADARR_API_KEY}
       - QBIT_URL=http://qbittorrent:8080
+      - BAZARR_URL=http://bazarr:6767
       - QBIT_USERNAME=${QBIT_USERNAME:-admin}
       - QBIT_PASSWORD=${QBIT_PASSWORD}
       - DRIVE_DEST=${DRIVE_DEST:-gdrive:Filmes}
@@ -161,6 +162,8 @@ services:
       - SEED_DAYS=${SEED_DAYS:-7}
       - AUTO_SEEDERS=${AUTO_SEEDERS:-50}
       - DRIVE_MIN_FREE_GB=${DRIVE_MIN_FREE_GB:-20}
+      - BAZARR_API_KEY=${BAZARR_API_KEY:-}
+      - SUBTITLE_WAIT_HOURS=${SUBTITLE_WAIT_HOURS:-6}
       - RCLONE_CONFIG=/config/rclone.conf
       - XDG_CACHE_HOME=/tmp
     volumes:

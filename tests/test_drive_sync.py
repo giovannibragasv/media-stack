@@ -179,6 +179,7 @@ class Harness(unittest.TestCase):
         dry_run=False,
         free=None,
         min_free=0,
+        bazarr=None,
     ):
         cfg = ds.Config(
             radarr_url="http://radarr",
@@ -191,6 +192,9 @@ class Harness(unittest.TestCase):
             seed=SEED,
             dry_run=dry_run,
             min_free_bytes=min_free,
+            bazarr_url="http://bazarr",
+            bazarr_key="k" if bazarr else "",
+            subtitle_wait_hours=6,
         )
 
         self.drive = FakeDrive(drive, self.drive_files, upload_code, free)
@@ -199,6 +203,7 @@ class Harness(unittest.TestCase):
             ds.Radarr(cfg.radarr_url, cfg.radarr_key, session=server),
             ds.QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass, session=server),
             self.drive,
+            bazarr,
             library_root=self.root,
         )
 
@@ -467,6 +472,74 @@ class Report(Harness):
         with self.assertLogs("drive_sync", "ERROR"):
             ds.report_pass(self.sync(FakeServers([]), drive=None), server)
         self.assertEqual(server.status, {**last_good, "error": "couldn't list gdrive:Filmes"})
+
+
+class FakeBazarr:
+    """Bazarr's /api/movies: the radarr ids it knows, those of them missing subtitles, or down."""
+
+    def __init__(self, missing=(), known=None, down=False):
+        self.headers = {}
+        self.missing, self.down = set(missing), down
+        self.known = set(known) if known is not None else None
+
+    def request(self, method, url, params=None, timeout=None):
+        if self.down:
+            raise requests.ConnectionError("bazarr down")
+        rid = params["radarrid[]"]
+        if self.known is not None and rid not in self.known:
+            return Resp(body={"data": []})
+        missing = ["pb"] if rid in self.missing else []
+        return Resp(body={"data": [{"radarrId": rid, "missing_subtitles": missing}]})
+
+
+class SubtitleWait(Harness):
+    def bazarr(self, **kw):
+        return ds.Bazarr("http://bazarr", "k", session=FakeBazarr(**kw))
+
+    def test_new_film_waits_while_subtitles_are_missing(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])  # imported 1 hour ago
+        out = self.sync(server, bazarr=self.bazarr(missing={1})).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, [])
+        self.assertTrue(self.exists("Mirror (1975)"))
+        self.assertEqual(out[ds.Outcome.WAITING], 1)
+
+    def test_a_film_bazarr_has_not_synced_yet_waits_too(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        self.sync(server, bazarr=self.bazarr(known=())).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, [])
+
+    def test_uploads_once_subtitles_arrive(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        out = self.sync(server, bazarr=self.bazarr()).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
+        self.assertEqual(out[ds.Outcome.FREED], 1)
+
+    def test_gives_up_waiting_after_the_window(self):
+        old = (NOW - timedelta(hours=7)).isoformat()
+        server = FakeServers([self.movie(1, "Mirror (1975)", added=old)])
+        self.sync(server, bazarr=self.bazarr(missing={1})).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
+
+    def test_film_already_on_drive_never_waits(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        out = self.sync(server, drive={"Mirror (1975)"}, bazarr=self.bazarr(missing={1})).run_pass(
+            NOW
+        )
+        self.assertEqual(out[ds.Outcome.FREED], 1)
+
+    def test_bazarr_down_does_not_block_uploads(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        with self.assertLogs("drive_sync", "WARNING"):
+            self.sync(server, bazarr=self.bazarr(down=True)).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
+
+    def test_no_key_means_no_bazarr_and_no_waiting(self):
+        with mock.patch.dict(ds.os.environ, {"RADARR_API_KEY": "k"}, clear=True):
+            cfg = ds.config_from_env(False)
+        self.assertEqual(cfg.bazarr_key, "")
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        self.sync(server).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
 
 
 class Adopt(Harness):
