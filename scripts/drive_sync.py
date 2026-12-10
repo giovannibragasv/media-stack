@@ -29,6 +29,8 @@ Radarr keeps freed movies listed as downloaded, because Drive is the library
 now. That needs Radarr's "Rescan Movie Folder after Refresh" set to Never (this
 script sets it), or Radarr would notice the empty folder and call the film
 missing. If Drive can't be listed, the pass does nothing and reports why.
+Uploads stop while Drive has less than DRIVE_MIN_FREE_GB free after the next
+film; the local copy stays put until there's room.
 
 Usage:
     python drive_sync.py --dry-run       # show what one pass would do
@@ -47,7 +49,7 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -78,6 +80,7 @@ class Outcome(StrEnum):
     ON_DRIVE = "on_drive"
     MISSING = "missing"
     WAITING = "waiting"
+    NO_SPACE = "no_space"
     FAILED = "failed"
     STOP = "stop"
 
@@ -100,6 +103,7 @@ class Config:
     mode: Mode
     seed: SeedPolicy
     dry_run: bool
+    min_free_bytes: int
 
 
 class DriveError(RuntimeError):
@@ -269,6 +273,22 @@ class Drive:
     def __init__(self, dest: str):
         self.dest = dest.rstrip("/")
 
+    def free_bytes(self) -> int | None:
+        """Free space on the Drive account, or None if rclone can't tell."""
+        remote = self.dest.split(":", 1)[0] + ":"
+        try:
+            out = subprocess.run(
+                ["rclone", "about", remote, "--json"], check=False, capture_output=True, text=True
+            )
+            if out.returncode == 0:
+                return int(json.loads(out.stdout)["free"])
+            why = out.stderr.strip()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            why = str(e)
+        # Some accounts (shared drives, unlimited plans) report no free space; that mustn't stop uploads.
+        log.warning("Couldn't read free space on %s, uploading without a limit: %s", remote, why)
+        return None
+
     def path(self, folder_name: str) -> str:
         return f"{self.dest}/{folder_name}"
 
@@ -338,6 +358,10 @@ class Drive:
             )
 
 
+def folder_bytes(folder: Path) -> int:
+    return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+
+
 def library_folder(path: str | Path, library_root: Path = LIBRARY_ROOT) -> Path:
     """A movie folder from Radarr's database, refusing anything that isn't one folder
     directly under the library, so a bad record can never touch the library itself."""
@@ -363,6 +387,8 @@ class Sync:
     qbit: QBittorrent
     drive: Drive
     library_root: Path = LIBRARY_ROOT
+    # bytes free on Drive, less this pass's uploads
+    free: int | None = field(default=None, init=False)
 
     def act(self, what: str, do: Callable[[], object]) -> None:
         """Run a change, or only describe it in a dry run."""
@@ -376,6 +402,7 @@ class Sync:
         now = now or datetime.now(UTC)
         on_drive = self.drive.listing()
         tags = self.prepare_radarr()
+        self.free = self.drive.free_bytes()
         outcomes = Counter()
         for movie in self.radarr.movies():
             drive_copy = on_drive.get(Path(movie["path"]).name.casefold())
@@ -397,6 +424,14 @@ class Sync:
                     "stopping until the next pass"
                 )
                 break
+        if outcomes[Outcome.NO_SPACE]:
+            log.warning(
+                "%d film(s) not uploaded: Drive has %.1f GB free after this pass's uploads and "
+                "DRIVE_MIN_FREE_GB keeps %.0f GB spare; their local copies stay until there's room",
+                outcomes[Outcome.NO_SPACE],
+                self.free / 1024**3,
+                self.cfg.min_free_bytes / 1024**3,
+            )
         return outcomes
 
     def prepare_radarr(self) -> dict[int, str]:
@@ -444,8 +479,14 @@ class Sync:
         folder = Path(movie["path"])
         if not (folder / movie["movieFile"]["relativePath"]).exists():
             return self.settle_gone(movie, drive_copy)
+        # Bytes still to upload: for a film already on Drive, only what's beside it (subtitles).
+        size = max(0, folder_bytes(folder) - (drive_copy.size if drive_copy else 0))
         # Each step returns an Outcome to stop here, or None to go on (every Outcome is truthy).
-        return self.upload_gate(movie, now) or self.upload(folder) or self.settle_local(movie, tags)
+        return (
+            self.upload_gate(movie, size, now)
+            or self.upload(folder, size)
+            or self.settle_local(movie, tags)
+        )
 
     def settle_gone(self, movie: dict, drive_copy: DriveFolder | None) -> Outcome:
         """The file left the disk: it lives on Drive, or it's missing."""
@@ -460,24 +501,36 @@ class Sync:
         self.act(f"mark {title} missing (not on disk, not on Drive) and unmonitor it", mark_missing)
         return Outcome.MISSING
 
-    def upload_gate(self, movie: dict, now: datetime) -> Outcome | None:
+    def upload_gate(self, movie: dict, size: int, now: datetime) -> Outcome | None:
         """Why the movie can't be uploaded yet, or None if it can."""
         added = datetime.fromisoformat(movie["movieFile"]["dateAdded"])
         if (now - added).total_seconds() < MIN_AGE_MINUTES * 60:
             return Outcome.WAITING
+        if not self.has_room(size):
+            return Outcome.NO_SPACE
         return None
 
-    def upload(self, folder: Path) -> Outcome | None:
+    def upload(self, folder: Path, size: int) -> Outcome | None:
         """Upload and verify the folder; STOP if Drive won't take more today.
         Any other DriveError fails just this movie."""
         if self.cfg.dry_run:
             log.info("[dry-run] would upload and verify %s", folder.name)
+            self.reserve(size)  # so a dry run predicts what a real pass fits
             return None
         try:
             self.drive.upload(folder)
         except DriveLimitReached:
             return Outcome.STOP
+        self.reserve(size)
         return None
+
+    def has_room(self, size: int) -> bool:
+        """Nothing to upload, or an unknown free space, never blocks."""
+        return size == 0 or self.free is None or size + self.cfg.min_free_bytes <= self.free
+
+    def reserve(self, size: int) -> None:
+        if self.free is not None:
+            self.free -= size
 
     def settle_local(self, movie: dict, tags: dict[int, str]) -> Outcome:
         """The film is verified on Drive: free the local copy, or keep it seeding."""
@@ -529,6 +582,7 @@ def config_from_env(dry_run: bool) -> Config:
             auto_seeders=int(env("AUTO_SEEDERS", "50")),
         ),
         dry_run=dry_run,
+        min_free_bytes=int(float(env("DRIVE_MIN_FREE_GB", "20")) * 1024**3),
     )
 
 
