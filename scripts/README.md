@@ -84,3 +84,69 @@ curl -s -H "X-Api-Key: $RADARR_API_KEY" http://localhost:7878/api/v3/qualityprof
 
 > Note: `--root-folder` uses the in-container path (`/data/movies`), because
 > that's how Radarr sees the filesystem — not the host path.
+
+## `drive_sync.py`
+
+Runs inside the `uploader` service, every `DRIVE_SYNC_EVERY` seconds (15 minutes by default). Each pass:
+
+1. Copies each movie Radarr imported (at least 10 minutes ago) to `DRIVE_DEST`,
+   keeping Radarr's `Movie Title (Year)` folder, and verifies it with
+   `rclone check`. Both steps are idempotent, so a movie already there costs one
+   quick comparison per pass and nothing is ever freed unverified.
+2. Frees the local copy according to the mode: `apagar` (right away), `semear`
+   (after `SEED_RATIO` or `SEED_DAYS`) or `auto` (right away if the torrent has
+   `AUTO_SEEDERS`+ seeders, otherwise like `semear`). `DRIVE_SYNC_MODE` is the
+   default; tag a movie `apagar`, `semear` or `auto` in Radarr to override it.
+   The script creates the three tags.
+3. Freeing removes the torrent with its data in qBittorrent and the movie folder
+   from disk, and unmonitors the movie so it's never grabbed again.
+   A movie that fails is logged and retried next pass; the others carry on.
+
+**Radarr keeps freed movies as downloaded**, because Drive is the library now.
+For that the script sets Radarr's *Settings ▸ Media Management ▸ Rescan Movie
+Folder after Refresh* to **Never**, so Radarr no longer drops files it can't
+see. Each pass checks Drive instead: a movie Radarr lists as downloaded that is
+neither on disk nor on Drive is set back to missing and unmonitored (monitor it
+again to re-download). If Drive can't be listed, the pass does nothing.
+
+Movies you put on Drive yourself count too: if Radarr lists a movie as missing
+but its `Movie Title (Year)` folder is on Drive (case doesn't matter), the pass
+makes Radarr list it as downloaded. It writes a stand-in file with the Drive
+file's name and size (sparse, so it takes no disk), has Radarr rescan that one
+movie, deletes the stand-in and unmonitors the movie. Nothing is downloaded.
+
+Google limits uploads to 750 GB per day. When rclone hits that (or any other
+fatal error, such as lost access) the pass stops and the next one resumes.
+
+### One-time setup
+
+1. Fill in `QBIT_PASSWORD` (and `DRIVE_DEST` if your folder isn't `Filmes`) in `.env`.
+2. Create your own Google OAuth client. rclone's built-in one is shared by every
+   rclone user and often fails with `Error 403: rate_limit_exceeded`.
+   In the [Google Cloud console](https://console.cloud.google.com): create a
+   project, enable the **Google Drive API**, configure the OAuth consent screen
+   (External) and **publish it to production** (in testing mode the login expires
+   every 7 days and uploads stop), then create an **OAuth client ID** of type
+   **Desktop app**.
+3. Create the rclone remote `gdrive`. It opens a browser to log in to Google
+   (accept the "Google hasn't verified this app" warning: the app is yours), so
+   do it on the host:
+
+   ```bash
+   brew install rclone          # or your package manager
+   RCLONE_CONFIG=config/uploader/rclone.conf rclone config create gdrive drive \
+     scope=drive client_id=YOUR_CLIENT_ID client_secret=YOUR_CLIENT_SECRET
+   ```
+
+   If you moved `CONFIG_ROOT`, write the file to `$CONFIG_ROOT/uploader/rclone.conf`.
+4. See what the first pass would do, without changing anything:
+
+   ```bash
+   docker compose run --rm uploader python /app/drive_sync.py --dry-run
+   ```
+
+5. Start it: `docker compose up -d uploader`, and follow it with
+   `docker compose logs -f uploader`.
+
+Run the tests with `python -m unittest discover -s tests`.
+

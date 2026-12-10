@@ -1,0 +1,358 @@
+"""drive_sync tests. Radarr and qBittorrent are faked at the HTTP session, so the real clients run."""
+import json
+import sys
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import drive_sync as ds
+
+NOW = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+OLD = (NOW - timedelta(hours=1)).isoformat()
+SEED = ds.SeedPolicy(ratio=1.0, days=7, auto_seeders=50)
+
+
+class Resp:
+    def __init__(self, status=200, body=None, text=None):
+        self.status_code = status
+        self.text = text if text is not None else ("" if body is None else json.dumps(body))
+        self.content = self.text.encode()
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code}")
+
+
+class FakeServers:
+    """Radarr at http://radarr and qBittorrent at http://qbit, behind one fake requests.Session."""
+
+    def __init__(self, movies=(), tags=None, history=None, torrents=None, rescan="always", accepts=True):
+        self.headers = {}
+        self.movies = list(movies)
+        self.tags = dict(tags or {})
+        self.history = history or {}
+        self.torrents = torrents or {}
+        self.mm = {"id": 1, "rescanAfterRefresh": rescan}
+        self.unmonitored, self.deleted_files, self.deleted_torrents = [], [], []
+        self.qbit_session_valid = False
+        self.qbit_logins = 0
+        self.accepts = accepts  # whether a rescan imports what it finds
+        self.seen_on_rescan = []
+
+    def request(self, method, url, params=None, json=None, data=None, timeout=None):
+        u = urlsplit(url)
+        if u.hostname == "radarr":
+            return self.radarr(method, u.path.removeprefix("/api/v3"), params, json)
+        return self.qbit(method, u.path.removeprefix("/api/v2"), params, data)
+
+    def radarr(self, method, path, params, body):
+        if (method, path) == ("GET", "/movie"):
+            return Resp(body=self.movies)
+        if method == "GET" and path.startswith("/movie/"):
+            return Resp(body=next(m for m in self.movies if m["id"] == int(path.rsplit("/", 1)[1])))
+        if (method, path) == ("POST", "/command"):
+            movie = next(m for m in self.movies if m["id"] == body["movieId"])  # not movieIds: that rescans all
+            folder = Path(movie["path"])
+            files = [(f.name, f.stat().st_size) for f in folder.iterdir()] if folder.exists() else []
+            self.seen_on_rescan += files
+            if files and self.accepts:
+                movie["hasFile"], movie["movieFile"] = True, {"id": 99, "relativePath": files[0][0], "dateAdded": OLD}
+            return Resp(body={"id": 1})
+        if (method, path) == ("GET", "/command/1"):
+            return Resp(body={"status": "completed"})
+        if (method, path) == ("GET", "/tag"):
+            return Resp(body=[{"id": i, "label": label} for i, label in self.tags.items()])
+        if (method, path) == ("POST", "/tag"):
+            self.tags[100 + len(self.tags)] = body["label"]
+            return Resp(body={})
+        if (method, path) == ("GET", "/history/movie"):
+            return Resp(body=self.history.get(params["movieId"], []))
+        if (method, path) == ("PUT", "/movie/editor"):
+            self.unmonitored += body["movieIds"]
+            return Resp(body={})
+        if method == "DELETE" and path.startswith("/moviefile/"):
+            self.deleted_files.append(int(path.rsplit("/", 1)[1]))
+            return Resp()
+        if (method, path) == ("GET", "/config/mediamanagement"):
+            return Resp(body=dict(self.mm))
+        if (method, path) == ("PUT", "/config/mediamanagement/1"):
+            self.mm = body
+            return Resp(body=body)
+        raise AssertionError(f"unexpected Radarr call {method} {path}")
+
+    def qbit(self, method, path, params, data):
+        if path == "/auth/login":
+            self.qbit_logins += 1
+            self.qbit_session_valid = data["password"] == "right"
+            return Resp(204 if self.qbit_session_valid else 401, text="")
+        if not self.qbit_session_valid:
+            return Resp(403, text="Forbidden")
+        if path == "/torrents/info":
+            t = self.torrents.get(params["hashes"])
+            return Resp(body=[t] if t else [])
+        if path == "/torrents/delete":
+            self.deleted_torrents.append(data["hashes"])
+            return Resp(text="")
+        raise AssertionError(f"unexpected qBittorrent call {method} {path}")
+
+
+def torrent(seeders=5, ratio=0.2, seeding_time=100):
+    return {"num_complete": seeders, "ratio": ratio, "seeding_time": seeding_time}
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "movies"
+        self.root.mkdir()
+        self.uploads = []
+        self.drive_files = {}
+
+    def movie(self, mid, title, on_disk=True, added=OLD, tags=()):
+        folder = self.root / title
+        if on_disk:
+            folder.mkdir()
+            (folder / "film.mkv").write_bytes(b"x")
+        return {"id": mid, "hasFile": True, "path": str(folder), "tags": list(tags),
+                "movieFile": {"id": mid * 10, "relativePath": "film.mkv", "dateAdded": added}}
+
+    def sync(self, server, drive=frozenset(), upload_code=0, mode=ds.Mode.APAGAR, dry_run=False):
+        cfg = ds.Config(radarr_url="http://radarr", radarr_key="k", qbit_url="http://qbit", qbit_user="admin",
+                        qbit_pass="right", dest="gdrive:Filmes", mode=mode, seed=SEED, dry_run=dry_run)
+
+        def upload(folder, dest):
+            self.uploads.append(folder.name)
+            return upload_code
+
+        return ds.Sync(cfg, ds.Radarr(cfg.radarr_url, cfg.radarr_key, session=server),
+                       ds.QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass, session=server),
+                       upload=upload,
+                       list_drive=lambda dest: None if drive is None else {d.casefold(): d for d in drive},
+                       drive_movie_file=lambda path: self.drive_files.get(path), library_root=self.root)
+
+    def exists(self, title):
+        return (self.root / title).exists()
+
+
+class Decisions(unittest.TestCase):
+    def test_tag_overrides_default_and_least_destructive_wins(self):
+        self.assertEqual(ds.resolve_mode(set(), ds.Mode.APAGAR), ds.Mode.APAGAR)
+        self.assertEqual(ds.resolve_mode({"auto"}, ds.Mode.APAGAR), ds.Mode.AUTO)
+        self.assertEqual(ds.resolve_mode({"apagar", "semear"}, ds.Mode.APAGAR), ds.Mode.SEMEAR)
+
+    def test_apagar_frees_even_while_seeding(self):
+        self.assertTrue(ds.should_free(ds.Mode.APAGAR, ds.Torrent(1, 0.1, 60), SEED)[0])
+
+    def test_semear_keeps_until_ratio_or_days(self):
+        self.assertFalse(ds.should_free(ds.Mode.SEMEAR, ds.Torrent(500, 0.4, 3600), SEED)[0])
+        self.assertTrue(ds.should_free(ds.Mode.SEMEAR, ds.Torrent(1, 1.0, 0), SEED)[0])
+        self.assertTrue(ds.should_free(ds.Mode.SEMEAR, ds.Torrent(1, 0.1, 7 * 86400), SEED)[0])
+
+    def test_auto_frees_popular_and_seeds_rare(self):
+        self.assertTrue(ds.should_free(ds.Mode.AUTO, ds.Torrent(50, 0.0, 0), SEED)[0])
+        self.assertFalse(ds.should_free(ds.Mode.AUTO, ds.Torrent(3, 0.0, 0), SEED)[0])
+
+    def test_no_torrent_means_nothing_to_seed(self):
+        self.assertTrue(ds.should_free(ds.Mode.SEMEAR, None, SEED)[0])
+
+
+class Pass(Harness):
+    def test_apagar_uploads_then_frees_both_copies_and_keeps_radarr_record(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")], history={1: [{"downloadId": "ABC"}]},
+                             torrents={"abc": torrent()})
+        out = self.sync(server).run_pass(NOW)
+        self.assertEqual(self.uploads, ["Mirror (1975)"])
+        self.assertEqual(server.deleted_torrents, ["abc"])
+        self.assertFalse(self.exists("Mirror (1975)"))
+        self.assertEqual(server.unmonitored, [1])
+        self.assertEqual(server.deleted_files, [])  # Radarr still lists it as downloaded
+        self.assertEqual(out[ds.Outcome.FREED], 1)
+
+    def test_semear_verifies_every_pass_and_keeps_seeding(self):
+        server = FakeServers([self.movie(1, "Happiness (1998)", tags=[7])], tags={7: "semear"},
+                             history={1: [{"downloadId": "H"}]}, torrents={"h": torrent(seeders=2)})
+        sync = self.sync(server)
+        sync.run_pass(NOW)
+        out = sync.run_pass(NOW)
+        self.assertEqual(self.uploads, ["Happiness (1998)"] * 2)  # copy+check is idempotent
+        self.assertEqual(server.deleted_torrents, [])
+        self.assertTrue(self.exists("Happiness (1998)"))
+        self.assertEqual(out[ds.Outcome.KEPT], 1)
+
+    def test_newest_grab_decides_the_torrent(self):
+        server = FakeServers([self.movie(1, "Magnolia (1999)")], history={1: [
+            {"date": "2026-01-01T00:00:00Z", "downloadId": "OLD"},
+            {"date": "2026-06-01T00:00:00Z", "downloadId": "NEW"}]}, torrents={"new": torrent()})
+        self.sync(server).run_pass(NOW)
+        self.assertEqual(server.deleted_torrents, ["new"])
+
+    def test_failed_upload_never_frees(self):
+        server = FakeServers([self.movie(1, "La Chinoise (1967)")], history={1: [{"downloadId": "Z"}]},
+                             torrents={"z": torrent(seeders=90, ratio=2.0)})
+        out = self.sync(server, upload_code=1).run_pass(NOW)
+        self.assertEqual(server.deleted_torrents, [])
+        self.assertTrue(self.exists("La Chinoise (1967)"))
+        self.assertEqual(out[ds.Outcome.FAILED], 1)
+
+    def test_fatal_rclone_error_stops_the_pass(self):
+        server = FakeServers([self.movie(1, "A (2001)"), self.movie(2, "B (2002)")])
+        self.sync(server, upload_code=ds.RCLONE_FATAL).run_pass(NOW)
+        self.assertEqual(self.uploads, ["A (2001)"])
+
+    def test_fresh_import_waits(self):
+        fresh = self.movie(1, "Primetime (2026)", added=(NOW - timedelta(minutes=2)).isoformat())
+        out = self.sync(FakeServers([fresh])).run_pass(NOW)
+        self.assertEqual(self.uploads, [])
+        self.assertEqual(out[ds.Outcome.WAITING], 1)
+
+    def test_gone_from_disk_but_on_drive_stays_downloaded(self):
+        server = FakeServers([self.movie(1, "Punch-Drunk Love (2002)", on_disk=False)])
+        out = self.sync(server, drive={"Punch-drunk LOVE (2002)"}).run_pass(NOW)  # case differs on Drive
+        self.assertEqual((server.deleted_files, server.unmonitored), ([], []))
+        self.assertEqual(out[ds.Outcome.ON_DRIVE], 1)
+
+    def test_gone_from_disk_and_drive_is_missing_and_unmonitored(self):
+        server = FakeServers([self.movie(1, "Backrooms (2026)", on_disk=False)])
+        self.sync(server, drive={"Other (1999)"}).run_pass(NOW)
+        self.assertEqual(server.deleted_files, [10])
+        self.assertEqual(server.unmonitored, [1])
+
+    def test_unlistable_drive_does_nothing(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)"), self.movie(2, "Gone (2000)", on_disk=False)])
+        out = self.sync(server, drive=None).run_pass(NOW)
+        self.assertEqual((self.uploads, server.deleted_files, server.tags), ([], [], {}))
+        self.assertEqual(out, {})
+
+    def test_one_bad_movie_doesnt_stop_the_others(self):
+        outside = self.movie(1, "Evil (2000)")
+        outside["path"] = str(self.root.parent)  # a corrupt record pointing above the library
+        outside["movieFile"]["relativePath"] = "movies/Evil (2000)/film.mkv"
+        server = FakeServers([outside, self.movie(2, "Mirror (1975)")])
+        out = self.sync(server).run_pass(NOW)
+        self.assertTrue(self.root.exists())
+        self.assertFalse(self.exists("Mirror (1975)"))
+        self.assertEqual((out[ds.Outcome.FAILED], out[ds.Outcome.FREED]), (1, 1))
+
+    def test_dry_run_changes_nothing(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)"), self.movie(2, "Gone (2000)", on_disk=False)],
+                             history={1: [{"downloadId": "ABC"}]}, torrents={"abc": torrent()})
+        self.sync(server, dry_run=True).run_pass(NOW)
+        self.assertEqual(self.uploads, [])
+        self.assertEqual((server.deleted_torrents, server.deleted_files, server.unmonitored, server.tags),
+                         ([], [], [], {}))
+        self.assertEqual(server.mm["rescanAfterRefresh"], "always")
+        self.assertTrue(self.exists("Mirror (1975)"))
+
+    def test_sets_up_tags_and_stops_rescans_once(self):
+        server = FakeServers([], tags={1: "semear"})
+        sync = self.sync(server)
+        sync.run_pass(NOW)
+        sync.run_pass(NOW)
+        self.assertEqual(sorted(server.tags.values()), ["apagar", "auto", "semear"])
+        self.assertEqual(server.mm["rescanAfterRefresh"], "never")
+
+
+class Adopt(Harness):
+    """A movie on Drive that Radarr calls missing becomes downloaded, with nothing left on disk."""
+
+    def missing(self, mid, title, path=None):
+        return {"id": mid, "hasFile": False, "monitored": True, "path": path or str(self.root / title), "tags": []}
+
+    def test_on_drive_but_missing_becomes_downloaded(self):
+        server = FakeServers([self.missing(1, "Mirror (1975)")])
+        self.drive_files["gdrive:Filmes/MIRROR (1975)"] = ("Mirror.1975.mkv", 4_696_594_537)
+        out = self.sync(server, drive={"MIRROR (1975)"}).run_pass(NOW)
+        self.assertEqual(server.seen_on_rescan, [("Mirror.1975.mkv", 4_696_594_537)])
+        self.assertTrue(server.movies[0]["hasFile"])
+        self.assertEqual(server.unmonitored, [1])
+        self.assertFalse(self.exists("Mirror (1975)"))  # the stand-in is gone
+        self.assertEqual(out[ds.Outcome.ADOPTED], 1)
+
+    def test_then_it_stays_downloaded(self):
+        server = FakeServers([self.missing(1, "Mirror (1975)")])
+        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        sync = self.sync(server, drive={"Mirror (1975)"})
+        sync.run_pass(NOW)
+        out = sync.run_pass(NOW)
+        self.assertEqual((out[ds.Outcome.ON_DRIVE], server.deleted_files), (1, []))
+
+    def test_missing_and_not_on_drive_is_left_alone(self):
+        server = FakeServers([self.missing(1, "Wanted (2008)")])
+        self.assertEqual(self.sync(server).run_pass(NOW), {})
+        self.assertEqual(server.unmonitored, [])
+
+    def test_radarr_refusing_the_stand_in_is_a_failure_with_nothing_left(self):
+        server = FakeServers([self.missing(1, "Mirror (1975)")], accepts=False)
+        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        out = self.sync(server, drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual((out[ds.Outcome.FAILED], server.unmonitored), (1, []))
+        self.assertFalse(self.exists("Mirror (1975)"))
+
+    def test_never_touches_a_folder_with_files(self):
+        movie = self.missing(1, "Mirror (1975)")
+        (self.root / "Mirror (1975)").mkdir()
+        (self.root / "Mirror (1975)" / "partial.mkv").write_bytes(b"x")
+        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        out = self.sync(FakeServers([movie]), drive={"Mirror (1975)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.FAILED], 1)
+        self.assertTrue((self.root / "Mirror (1975)" / "partial.mkv").exists())
+
+    def test_path_outside_the_library_is_refused(self):
+        movie = self.missing(1, "Globe (1989)", path="/movies/Globe (1989)")
+        out = self.sync(FakeServers([movie]), drive={"Globe (1989)"}).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.FAILED], 1)
+
+    def test_dry_run_only_says_so(self):
+        server = FakeServers([self.missing(1, "Mirror (1975)")])
+        self.drive_files["gdrive:Filmes/Mirror (1975)"] = ("m.mkv", 10)
+        self.sync(server, drive={"Mirror (1975)"}, dry_run=True).run_pass(NOW)
+        self.assertEqual((server.seen_on_rescan, self.exists("Mirror (1975)")), ([], False))
+
+
+class QbitSession(unittest.TestCase):
+    def client(self, server, password="right"):
+        return ds.QBittorrent("http://qbit", "admin", password, session=server)
+
+    def test_logs_in_again_when_the_session_expires(self):
+        server = FakeServers(torrents={"h": torrent()})
+        q = self.client(server)
+        self.assertIsNotNone(q.torrent("H"))
+        server.qbit_session_valid = False  # an hour later
+        self.assertIsNotNone(q.torrent("H"))
+        self.assertEqual(server.qbit_logins, 2)
+
+    def test_wrong_password_is_a_clear_error(self):
+        with self.assertRaisesRegex(RuntimeError, "QBIT_PASSWORD"):
+            self.client(FakeServers(), password="wrong").torrent("H")
+
+    def test_accepts_qbittorrent_4_login(self):
+        class V4(FakeServers):
+            def qbit(self, method, path, params, data):
+                if path == "/auth/login":
+                    self.qbit_session_valid = True
+                    return Resp(200, text="Ok.")
+                return super().qbit(method, path, params, data)
+        self.assertIsNone(self.client(V4()).torrent("H"))
+
+
+class FreeLocal(unittest.TestCase):
+    def test_refuses_anything_but_a_movie_folder(self):
+        root = Path(tempfile.mkdtemp()) / "movies"
+        (root / "Film (2000)").mkdir(parents=True)
+        for bad in (root, root.parent):
+            with self.assertRaises(RuntimeError):
+                ds.free_local(bad, root)
+        ds.free_local(root / "Film (2000)", root)
+        self.assertTrue(root.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
