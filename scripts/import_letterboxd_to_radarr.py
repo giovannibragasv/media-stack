@@ -31,7 +31,7 @@ import logging
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 import requests
@@ -301,26 +301,46 @@ def run(cfg: Config, radarr: Radarr, csv_path: str, unmatched_path: str) -> int:
     else:
         rejected = apply(radarr, plan, cfg)
         log.info("Done. added=%d, rejected=%d", len(plan.movies_to_add) - rejected, rejected)
+    failed = sum(r["reason"] == "lookup_error" for r in unmatched_rows)
+    if failed:
+        log.error("%d lookups failed; run it again to retry them", failed)
+        return 3
     return 0
 
 
+def config_from_env(dry_run: bool = False) -> Config:
+    """Settings from the environment, with the defaults; the CLI's flags start from these."""
+    return Config(
+        radarr_url=os.getenv("RADARR_URL") or "http://localhost:7878",
+        api_key=os.getenv("RADARR_API_KEY") or "",
+        root_folder=os.getenv("RADARR_ROOT_FOLDER") or "/data/movies",
+        quality_profile_id=int(os.getenv("RADARR_QUALITY_PROFILE_ID") or "7"),
+        search_on_add=False,
+        sleep=0.5,
+        dry_run=dry_run,
+        limit=None,
+        backfill_tags=False,
+    )
+
+
 def main() -> int:
+    env = config_from_env()
     p = argparse.ArgumentParser(description="Import a Letterboxd watchlist into Radarr.")
     p.add_argument("--csv", required=True, help="Path to Letterboxd watchlist CSV")
     p.add_argument(
         "--url",
-        default=os.getenv("RADARR_URL", "http://localhost:7878"),
+        default=env.radarr_url,
         help="Radarr base URL (default: env RADARR_URL or http://localhost:7878)",
     )
     p.add_argument(
         "--root-folder",
-        default=os.getenv("RADARR_ROOT_FOLDER", "/data/movies"),
+        default=env.root_folder,
         help="Radarr root folder path (default: /data/movies)",
     )
     p.add_argument(
         "--quality-profile-id",
         type=int,
-        default=int(os.getenv("RADARR_QUALITY_PROFILE_ID", "7")),
+        default=env.quality_profile_id,
         help="Radarr quality profile id (default: 7 = 'Movies 1080p')",
     )
     p.add_argument(
@@ -328,7 +348,7 @@ def main() -> int:
         action="store_true",
         help="Tell Radarr to search for each movie right after adding",
     )
-    p.add_argument("--sleep", type=float, default=0.5, help="Seconds between API calls")
+    p.add_argument("--sleep", type=float, default=env.sleep, help="Seconds between API calls")
     p.add_argument("--limit", type=int, default=None, help="Only process the first N rows")
     p.add_argument("--dry-run", action="store_true", help="Report actions without adding anything")
     p.add_argument(
@@ -353,14 +373,13 @@ def main() -> int:
         datefmt="%H:%M:%S",
     )
 
-    api_key = os.getenv("RADARR_API_KEY")
-    if not api_key:
+    if not env.api_key:
         log.error("RADARR_API_KEY is not set. Export it or add it to ../.env and `source` it.")
         return 2
 
-    cfg = Config(
+    cfg = replace(
+        env,
         radarr_url=args.url,
-        api_key=api_key,
         root_folder=args.root_folder,
         quality_profile_id=args.quality_profile_id,
         search_on_add=args.search,
