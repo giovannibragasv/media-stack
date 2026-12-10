@@ -29,6 +29,7 @@ DATA_ROOT="${DATA_ROOT:-./data}"
 echo "▶ creating folders (config: $CONFIG_ROOT, data: $DATA_ROOT)"
 mkdir -p \
   "$CONFIG_ROOT" \
+  "$CONFIG_ROOT/uploader" \
   "$DATA_ROOT/downloads/incomplete" \
   "$DATA_ROOT/movies" \
   "$DATA_ROOT/tv" \
