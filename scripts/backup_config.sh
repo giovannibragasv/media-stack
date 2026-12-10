@@ -5,6 +5,8 @@
 # SQLite databases are copied with sqlite3's online backup, so the stack can
 # keep running. Regenerable bulk (caches, logs, artwork, transcodes, the apps'
 # own backup zips) is skipped. Only the newest N archives are kept.
+# With BACKUP_DRIVE_DEST set (an rclone path), each new archive is also copied
+# there with the uploader's rclone.conf, and the Drive copy is pruned to N too.
 #
 # Usage:  ./scripts/backup_config.sh [--dest DIR] [--keep N]
 #   --dest DIR  where archives go (env BACKUP_DIR, default <repo>/backups)
@@ -21,7 +23,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dest) DEST="${2:?--dest needs a folder}"; shift 2 ;;
     --keep) KEEP="${2:?--keep needs a number}"; shift 2 ;;
-    -h|--help) sed -n '3,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,/^$/p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -34,6 +36,7 @@ source "$SCRIPT_DIR/lib/env.sh"
 CONFIG_ROOT="$(env_value CONFIG_ROOT ./config)"
 case "$CONFIG_ROOT" in /*) ;; *) CONFIG_ROOT="$REPO_ROOT/$CONFIG_ROOT" ;; esac
 [ -d "$CONFIG_ROOT" ] || { echo "config folder not found: $CONFIG_ROOT" >&2; exit 1; }
+BACKUP_DRIVE_DEST="$(env_value BACKUP_DRIVE_DEST "")"
 
 # Paths relative to CONFIG_ROOT, matched with find -path (a * also spans /).
 EXCLUDES=(
@@ -81,9 +84,27 @@ name="config-$(date +%Y%m%d-%H%M%S).tar.gz"
 mv -f "$DEST/.$name.partial" "$DEST/$name"
 echo "wrote $DEST/$name ($(du -h "$DEST/$name" | cut -f1), $dbs databases checked ok)"
 
+# prune_oldest KEEP DIR CMD...: names on stdin are oldest first.
+prune_oldest() {
+  local keep="$1" dir="${2%/}" names=() n i
+  shift 2
+  while IFS= read -r n; do [ -n "$n" ] && names+=("$n"); done
+  for ((i = 0; i < ${#names[@]} - keep; i++)); do
+    "$@" "$dir/${names[$i]}"
+    echo "pruned $dir/${names[$i]}"
+  done
+}
+
 shopt -s nullglob
 archives=("$DEST"/config-*.tar.gz) # glob order is oldest first, by timestamped name
-for ((i = 0; i < ${#archives[@]} - KEEP; i++)); do
-  rm -f -- "${archives[$i]}"
-  echo "pruned ${archives[$i]}"
-done
+printf '%s\n' "${archives[@]##*/}" | prune_oldest "$KEEP" "$DEST" rm -f --
+
+[ -n "$BACKUP_DRIVE_DEST" ] || exit 0
+# Checked only now, so a broken Drive setup never costs the local archive.
+command -v rclone >/dev/null || { echo "BACKUP_DRIVE_DEST needs rclone (brew install rclone)" >&2; exit 1; }
+export RCLONE_CONFIG="${RCLONE_CONFIG:-$CONFIG_ROOT/uploader/rclone.conf}"
+rclone copy "$DEST/$name" "$BACKUP_DRIVE_DEST"
+echo "copied to $BACKUP_DRIVE_DEST/$name"
+# A plain assignment, so a failed listing stops the script (set -e) instead of pruning nothing.
+on_drive="$(rclone lsf --files-only --include 'config-*.tar.gz' "$BACKUP_DRIVE_DEST" | sort)"
+prune_oldest "$KEEP" "$BACKUP_DRIVE_DEST" rclone deletefile <<<"$on_drive"

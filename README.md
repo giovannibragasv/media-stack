@@ -270,6 +270,12 @@ Archives contain API keys, passwords and the uploader's Google Drive login
 (`uploader/rclone.conf`). They are written `0600` and
 `backups/` is gitignored; keep copies somewhere private.
 
+**Off-site copy (optional):** set `BACKUP_DRIVE_DEST` in `.env` to an rclone path,
+e.g. a folder next to `DRIVE_DEST` such as `gdrive:media-stack-backups`. Each run then also copies the new archive
+there with the uploader's `rclone.conf` (needs `rclone` on `PATH`) and keeps
+the newest N on Drive as well. The Drive copy holds the same secrets, so it is
+only as private as that Google account.
+
 **Restore:**
 
 ```bash
