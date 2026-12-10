@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Scopes as in CONTRIBUTING.md; `!` marks a breaking change.
+pattern='^(feat|fix|refactor|test|docs|build|ci|chore|perf|revert)(\((compose|scripts|importer)\))?!?: .*[^.]$'
+subject="$(head -1 "$1")"
+# Messages git writes itself: local fixups (CI rejects them), merges and reverts.
+if [[ "$subject" =~ ^((fixup|squash|amend)!\ |Merge\ (branch|pull\ request|remote-tracking)\ |Revert\ \") ]]; then exit 0; fi
+if ! printf '%s' "$subject" | grep -qE "$pattern"; then
+  echo "commit-msg: not a Conventional Commit: $subject" >&2
+  echo "  expected: type(scope): subject   e.g. feat(scripts): add backup" >&2
+  exit 1
+fi
