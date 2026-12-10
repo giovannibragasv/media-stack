@@ -83,6 +83,7 @@ class EnvValueTest(unittest.TestCase):
                 "config",
                 "config/recyclarr",
                 "config/uploader",
+                "config/watchlist",
                 "data",
                 "data/downloads",
                 "data/downloads/incomplete",
