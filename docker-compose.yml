@@ -160,6 +160,7 @@ services:
       - SEED_RATIO=${SEED_RATIO:-1.0}
       - SEED_DAYS=${SEED_DAYS:-7}
       - AUTO_SEEDERS=${AUTO_SEEDERS:-50}
+      - DRIVE_MIN_FREE_GB=${DRIVE_MIN_FREE_GB:-20}
       - RCLONE_CONFIG=/config/rclone.conf
       - XDG_CACHE_HOME=/tmp
     volumes:
