@@ -23,6 +23,7 @@ twice and your torrents keep seeding.
 | **Jellyfin** | Media server / frontend | `lscr.io/linuxserver/jellyfin` | http://localhost:8096 |
 | **FlareSolverr** | Cloudflare solver for protected public indexers | `ghcr.io/flaresolverr/flaresolverr` | http://localhost:8191 |
 | **Uploader** | Sends imported movies to Google Drive, then frees local space | built from `docker/uploader` | (no UI) |
+| **Drive HTTP** | Serves Drive read-only so Jellyfin can stream freed films | `rclone/rclone` | (no UI) |
 | **Bazarr** | Subtitles for Radarr and Sonarr imports | `lscr.io/linuxserver/bazarr` | http://localhost:6767 |
 | **Homepage** | One landing page with a live tile for every service | `ghcr.io/gethomepage/homepage` | http://localhost:3000 |
 | **Recyclarr** | Syncs TRaSH-guide quality profiles into Radarr and Sonarr (run on demand) | `ghcr.io/recyclarr/recyclarr` | none |
