@@ -30,7 +30,9 @@ now. That needs Radarr's "Rescan Movie Folder after Refresh" set to Never (this
 script sets it), or Radarr would notice the empty folder and call the film
 missing. If Drive can't be listed, the pass does nothing and reports why.
 Uploads stop while Drive has less than DRIVE_MIN_FREE_GB free after the next
-film; the local copy stays put until there's room.
+film; the local copy stays put until there's room. With BAZARR_API_KEY set, a
+new film waits (up to SUBTITLE_WAIT_HOURS after import) while Bazarr still lists
+missing subtitles for it, so the .srt goes to Drive with the film.
 
 Usage:
     python drive_sync.py --dry-run       # show what one pass would do
@@ -115,6 +117,9 @@ class Config:
     seed: SeedPolicy
     dry_run: bool
     min_free_bytes: int
+    bazarr_url: str
+    bazarr_key: str  # empty: no Bazarr, nothing waits for subtitles
+    subtitle_wait_hours: float
 
 
 class DriveError(RuntimeError):
@@ -275,6 +280,26 @@ class QBittorrent:
         )
 
 
+class Bazarr:
+    def __init__(self, base_url: str, api_key: str, session=None):
+        self.base = base_url.rstrip("/") + "/api"
+        self.session = session or requests.Session()
+        self.session.headers.update({"X-API-KEY": api_key})
+
+    def missing_subtitles(self, radarr_id: int) -> bool:
+        """Whether Bazarr still wants subtitles for this movie.
+
+        A movie Bazarr doesn't list yet counts as missing: right after an import it
+        hasn't synced from Radarr, and nothing has been searched for.
+        """
+        r = self.session.request(
+            "GET", self.base + "/movies", params={"radarrid[]": radarr_id}, timeout=15
+        )
+        r.raise_for_status()
+        found = r.json().get("data", [])
+        return not found or any(m.get("missing_subtitles") for m in found)
+
+
 # ── rclone and disk ─────────────────────────────────────────────────────────
 
 
@@ -397,6 +422,7 @@ class Sync:
     radarr: Radarr
     qbit: QBittorrent
     drive: Drive
+    bazarr: Bazarr | None = None
     library_root: Path = LIBRARY_ROOT
     # bytes free on Drive, less this pass's uploads
     free: int | None = field(default=None, init=False)
@@ -514,12 +540,29 @@ class Sync:
 
     def upload_gate(self, movie: dict, size: int, now: datetime) -> Outcome | None:
         """Why the movie can't be uploaded yet, or None if it can."""
-        added = datetime.fromisoformat(movie["movieFile"]["dateAdded"])
-        if (now - added).total_seconds() < MIN_AGE_MINUTES * 60:
+        age = (now - datetime.fromisoformat(movie["movieFile"]["dateAdded"])).total_seconds()
+        if age < MIN_AGE_MINUTES * 60:
+            return Outcome.WAITING
+        # A film with nothing left to upload has nothing to wait for.
+        if size and self.waits_for_subtitles(movie, age):
             return Outcome.WAITING
         if not self.has_room(size):
             return Outcome.NO_SPACE
         return None
+
+    def waits_for_subtitles(self, movie: dict, age_seconds: float) -> bool:
+        """A new film waits for Bazarr's subtitles, up to subtitle_wait_hours after import."""
+        if not self.bazarr or age_seconds >= self.cfg.subtitle_wait_hours * 3600:
+            return False
+        title = Path(movie["path"]).name
+        try:
+            missing = self.bazarr.missing_subtitles(movie["id"])
+        except requests.RequestException as e:
+            log.warning("%s: couldn't ask Bazarr about subtitles, uploading anyway: %s", title, e)
+            return False
+        if missing:
+            log.info("%s: waiting for Bazarr's subtitles before uploading", title)
+        return missing
 
     def upload(self, folder: Path, size: int) -> Outcome | None:
         """Upload and verify the folder; STOP if Drive won't take more today.
@@ -653,6 +696,9 @@ def config_from_env(dry_run: bool) -> Config:
         ),
         dry_run=dry_run,
         min_free_bytes=int(float(env("DRIVE_MIN_FREE_GB", "20")) * 1024**3),
+        bazarr_url=env("BAZARR_URL", "http://bazarr:6767"),
+        bazarr_key=env("BAZARR_API_KEY"),
+        subtitle_wait_hours=float(env("SUBTITLE_WAIT_HOURS", "6")),
     )
 
 
@@ -674,6 +720,7 @@ def main() -> None:
         Radarr(cfg.radarr_url, cfg.radarr_key),
         QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass),
         Drive(cfg.dest),
+        Bazarr(cfg.bazarr_url, cfg.bazarr_key) if cfg.bazarr_key else None,
     )
     server = serve_status(8000) if args.every else None
     while True:
