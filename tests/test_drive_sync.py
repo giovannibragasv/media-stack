@@ -120,7 +120,7 @@ class FakeServers:
 
 class FakeDrive:
     """Drive as folder names (None: unlistable), each holding files[name] or one small film,
-    with free bytes on the account (None: unknown); uploads are recorded, not made."""
+    with free bytes on the account (None: unknown); an upload adds the folder's name."""
 
     def __init__(self, folders=frozenset(), files=None, upload_code=0, free=None):
         self.free = free
@@ -147,6 +147,7 @@ class FakeDrive:
             raise ds.DriveLimitReached("limit")
         if self.upload_code:
             raise ds.DriveError(f"upload failed (rclone exit {self.upload_code})")
+        self.names = {*self.names, folder.name}
 
     def download(self, folder_name, folder):
         self.downloads.append(folder_name)
@@ -189,6 +190,7 @@ class Harness(unittest.TestCase):
         free=None,
         min_free=0,
         bazarr=None,
+        drive_library=None,
     ):
         cfg = ds.Config(
             radarr_url="http://radarr",
@@ -204,6 +206,8 @@ class Harness(unittest.TestCase):
             bazarr_url="http://bazarr",
             bazarr_key="k" if bazarr else "",
             subtitle_wait_hours=6,
+            drive_library=drive_library,
+            drive_http_url="http://drive-http:8080",
         )
 
         self.drive = FakeDrive(drive, self.drive_files, upload_code, free)
@@ -625,6 +629,78 @@ class LocalTag(Harness):
         env = {"RADARR_API_KEY": "k", "DRIVE_SYNC_MODE": "local"}
         with mock.patch.dict(ds.os.environ, env, clear=True), self.assertRaises(SystemExit):
             ds.config_from_env(False)
+
+
+class DriveLibrary(Harness):
+    URL = "http://drive-http:8080/Mirror%20%281975%29/Mirror%201080p%20%5Bx%5D.mkv\n"  # file text
+
+    def setUp(self):
+        super().setUp()
+        self.lib = self.root.parent / "drive-library"
+        self.drive_files["Mirror (1975)"] = ("Mirror 1080p [x].mkv", 5)
+        self.stream = self.lib / "Mirror (1975)" / "Mirror 1080p [x].strm"
+
+    def run_pass(self, server=None, **kw):
+        sync = self.sync(
+            server or FakeServers(), drive={"Mirror (1975)"}, drive_library=self.lib, **kw
+        )
+        return sync.run_pass(NOW)
+
+    def test_one_strm_per_film_only_on_drive_pointing_at_drive_http(self):
+        self.run_pass()
+        self.assertEqual(self.stream.read_text(), self.URL)
+
+    def test_a_film_freed_this_pass_gets_its_strm_this_pass(self):
+        self.run_pass(FakeServers([self.movie(1, "Stalker (1979)")]))
+        self.assertTrue((self.lib / "Stalker (1979)" / "film.strm").exists())
+
+    def test_a_library_it_cant_write_shows_on_the_tile(self):
+        self.lib.write_text("not a folder")
+        server = types.SimpleNamespace(status=ds.pass_status(Counter(), None, NOW))
+        sync = self.sync(FakeServers(), drive={"Mirror (1975)"}, drive_library=self.lib)
+        with self.assertLogs("drive_sync", "ERROR"):
+            ds.report_pass(sync, server)
+        self.assertIn("drive-library", server.status["error"])
+
+    def test_a_film_still_on_disk_gets_no_strm(self):
+        self.run_pass(FakeServers([self.movie(1, "MIRROR (1975)", tags=(7,))], tags={7: "local"}))
+        self.assertFalse(self.lib.exists())
+
+    def test_a_changed_file_on_drive_moves_its_strm(self):
+        self.stream.parent.mkdir(parents=True)
+        (self.stream.parent / "Mirror 720p.strm").write_text("old\n")
+        self.run_pass()
+        self.assertEqual([p.name for p in self.stream.parent.iterdir()], [self.stream.name])
+        self.assertEqual(self.stream.read_text(), self.URL)
+
+    def test_a_film_gone_from_drive_loses_only_our_files(self):
+        for name, files in {
+            "Gone (2000)": ["b.strm"],
+            "Art (2001)": ["c.strm", "poster.jpg"],
+        }.items():
+            (self.lib / name).mkdir(parents=True)
+            for f in files:
+                (self.lib / name / f).write_text("x")
+        self.run_pass()
+        self.assertFalse((self.lib / "Gone (2000)").exists())
+        self.assertEqual([p.name for p in (self.lib / "Art (2001)").iterdir()], ["poster.jpg"])
+
+    def test_up_to_date_library_writes_nothing(self):
+        server = FakeServers()
+        self.run_pass(server)
+        with self.assertNoLogs("drive_sync", "INFO"):
+            self.run_pass(server)
+
+    def test_dry_run_writes_nothing(self):
+        self.run_pass(dry_run=True)
+        self.assertFalse(self.lib.exists())
+
+
+class PlanStreams(unittest.TestCase):
+    def test_writes_what_differs_and_removes_what_is_no_longer_wanted(self):
+        a, b, c = Path("/lib/A/a.strm"), Path("/lib/B/b.strm"), Path("/lib/C/c.strm")
+        writes, removes = ds.plan_streams({a: "u1", b: "u2"}, {a: "u1", b: "old", c: "u3"})
+        self.assertEqual((writes, removes), ({b: "u2"}, [c]))
 
 
 class Adopt(Harness):

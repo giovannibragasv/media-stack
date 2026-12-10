@@ -37,6 +37,10 @@ film; the local copy stays put until there's room. With BAZARR_API_KEY set, a
 new film waits (up to SUBTITLE_WAIT_HOURS after import) while Bazarr still lists
 missing subtitles for it, so the .srt goes to Drive with the film.
 
+With DRIVE_LIBRARY set, each pass also keeps one `.strm` file there for every
+film that's only on Drive, pointing at the `drive-http` service (`rclone serve
+http` of DRIVE_DEST). Jellyfin plays those as a library, streaming from Drive.
+
 Usage:
     python drive_sync.py --dry-run       # show what one pass would do
     python drive_sync.py                 # do one pass
@@ -61,6 +65,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
@@ -131,6 +136,8 @@ class Config:
     bazarr_url: str
     bazarr_key: str  # empty: no Bazarr, nothing waits for subtitles
     subtitle_wait_hours: float
+    drive_library: Path | None  # None: no .strm library for Jellyfin
+    drive_http_url: str
 
 
 class DriveError(RuntimeError):
@@ -406,6 +413,50 @@ def rclone_copy_verified(source: str, target: str, *extra: str) -> None:
         )
 
 
+def stream_files(
+    on_drive: dict[str, DriveFolder], skip: set[str], strm_root: Path, base_url: str
+) -> dict[Path, str]:
+    """The .strm files the Jellyfin library should hold: path -> the URL inside it."""
+    return {
+        strm_root
+        / d.name
+        / (Path(d.file).stem + ".strm"): f"{base_url}/{quote(d.name)}/{quote(d.file)}"
+        for key, d in on_drive.items()
+        if key not in skip
+    }
+
+
+def plan_streams(
+    want: dict[Path, str], have: dict[Path, str]
+) -> tuple[dict[Path, str], list[Path]]:
+    """What turns the .strm files we have into the ones we want: (files to write, files to remove)."""
+    writes = {path: url for path, url in want.items() if have.get(path) != url}
+    return writes, sorted(have.keys() - want.keys())
+
+
+def sync_streams(
+    want: dict[Path, str], strm_root: Path, act: Callable[[str, Callable], None]
+) -> None:
+    """Make strm_root hold exactly the wanted .strm files; leave anything else in it alone."""
+    have = {p: p.read_text().strip() for p in strm_root.glob("*/*.strm")}
+    writes, removes = plan_streams(want, have)
+    for stream, url in sorted(writes.items()):
+
+        def write(stream=stream, url=url):
+            stream.parent.mkdir(parents=True, exist_ok=True)
+            stream.write_text(url + "\n")
+
+        act(f"point {stream.parent.name} in the Jellyfin library at Drive", write)
+    for stream in removes:
+
+        def remove(stream=stream):
+            stream.unlink()
+            if not any(stream.parent.iterdir()):
+                stream.parent.rmdir()
+
+        act(f"remove {stream.parent.name}/{stream.name} from the Jellyfin library", remove)
+
+
 def folder_bytes(folder: Path) -> int:
     return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
 
@@ -469,6 +520,9 @@ class Sync:
                     "stopping until the next pass"
                 )
                 break
+        if self.cfg.drive_library:
+            # A film freed this pass may have gone up after the listing was taken.
+            self.update_drive_library(self.drive.listing() if outcomes[Outcome.FREED] else on_drive)
         if outcomes[Outcome.NO_SPACE]:
             log.warning(
                 "%d film(s) not uploaded: Drive has %.1f GB free after this pass's uploads and "
@@ -478,6 +532,20 @@ class Sync:
                 self.cfg.min_free_bytes / 1024**3,
             )
         return outcomes
+
+    def update_drive_library(self, on_drive: dict[str, DriveFolder]) -> None:
+        """One .strm per film that's only on Drive; films still on disk play from there."""
+        movies = self.library_root
+        # The folders, not Radarr, decide: Jellyfin's local library plays whatever is in them.
+        on_disk = (
+            {p.name.casefold() for p in movies.iterdir() if p.is_dir() and any(p.iterdir())}
+            if movies.exists()
+            else set()
+        )
+        strm_root = self.cfg.drive_library
+        sync_streams(
+            stream_files(on_drive, on_disk, strm_root, self.cfg.drive_http_url), strm_root, self.act
+        )
 
     def prepare_radarr(self) -> dict[int, str]:
         """Create the mode tags and stop folder rescans, once. Returns the tags by id."""
@@ -690,7 +758,7 @@ def report_pass(sync: Sync, server: StatusServer | None) -> None:
     """Run one pass, log it and publish it on the tile."""
     try:
         outcomes = sync.run_pass()
-    except (requests.RequestException, DriveError) as e:
+    except (requests.RequestException, DriveError, OSError) as e:  # OSError: the .strm library
         log.error("Pass failed, will retry: %s", e)
         if server:  # keep the last good pass's numbers; only the error is new
             server.status = {**server.status, "error": str(e)}
@@ -737,6 +805,8 @@ def config_from_env(dry_run: bool) -> Config:
         bazarr_url=env("BAZARR_URL", "http://bazarr:6767"),
         bazarr_key=env("BAZARR_API_KEY"),
         subtitle_wait_hours=float(env("SUBTITLE_WAIT_HOURS", "6")),
+        drive_library=Path(env("DRIVE_LIBRARY")) if env("DRIVE_LIBRARY") else None,
+        drive_http_url=env("DRIVE_HTTP_URL", "http://drive-http:8080").rstrip("/"),
     )
 
 
