@@ -4,7 +4,9 @@ import json
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -424,6 +426,47 @@ class ReadFree(unittest.TestCase):
         env = {"RADARR_API_KEY": "k", "DRIVE_MIN_FREE_GB": "1.5"}
         with mock.patch.dict(ds.os.environ, env, clear=True):
             self.assertEqual(ds.config_from_env(False).min_free_bytes, int(1.5 * 1024**3))
+
+
+class Status(unittest.TestCase):
+    def test_tile_counts_films_on_drive_waiting_and_failed(self):
+        outcomes = Counter({"on_drive": 20, "freed": 1, "waiting": 2, "no_space": 1, "failed": 1})
+        status = ds.pass_status(outcomes, 5 * 1024**3, NOW)
+        self.assertEqual(
+            status,
+            {
+                "last_pass": NOW.isoformat(timespec="seconds"),
+                "on_drive": 21,
+                "waiting": 3,
+                "failed": 1,
+                "drive_free_gb": 5.0,
+                "error": None,
+            },
+        )
+
+    def test_status_has_the_same_keys_before_the_first_pass(self):
+        self.assertEqual(
+            ds.pass_status(Counter(), None, None).keys(), ds.pass_status(Counter(), 1, NOW).keys()
+        )
+
+    def test_server_returns_the_latest_status_as_json(self):
+        server = ds.serve_status(0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        self.assertIsNone(requests.get(url, timeout=5).json()["last_pass"])
+        server.status = {**ds.pass_status(Counter(on_drive=3), None, NOW), "error": "radarr down"}
+        body = requests.get(url, timeout=5).json()
+        self.assertEqual((body["on_drive"], body["error"]), (3, "radarr down"))
+
+
+class Report(Harness):
+    def test_a_drive_that_cant_be_listed_shows_on_the_tile(self):
+        last_good = ds.pass_status(Counter(on_drive=3), None, NOW)
+        server = types.SimpleNamespace(status=last_good)
+        with self.assertLogs("drive_sync", "ERROR"):
+            ds.report_pass(self.sync(FakeServers([]), drive=None), server)
+        self.assertEqual(server.status, {**last_good, "error": "couldn't list gdrive:Filmes"})
 
 
 class Adopt(Harness):
