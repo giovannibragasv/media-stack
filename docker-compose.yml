@@ -164,6 +164,8 @@ services:
       - DRIVE_MIN_FREE_GB=${DRIVE_MIN_FREE_GB:-20}
       - BAZARR_API_KEY=${BAZARR_API_KEY:-}
       - SUBTITLE_WAIT_HOURS=${SUBTITLE_WAIT_HOURS:-6}
+      - DRIVE_LIBRARY=/data/drive-library
+      - DRIVE_HTTP_URL=${DRIVE_HTTP_URL:-}
       - RCLONE_CONFIG=/config/rclone.conf
       - XDG_CACHE_HOME=/tmp
     volumes:
@@ -172,6 +174,24 @@ services:
       - ./scripts:/app:ro
     command: ["python", "/app/drive_sync.py", "--every", "${DRIVE_SYNC_EVERY:-900}"]
     depends_on: [radarr, qbittorrent]
+    restart: unless-stopped
+    networks: [media-net]
+
+  # ── Drive over HTTP, so Jellyfin can stream the films the uploader freed ─────
+  #  Read-only `rclone serve http` of DRIVE_DEST. The uploader writes
+  #  /data/drive-library/<film>/<file>.strm pointing here; add that folder to
+  #  Jellyfin as a Movies library. rclone.conf is mounted read-only so only the
+  #  uploader ever rewrites it; this one keeps its refreshed token in memory.
+  drive-http:
+    image: rclone/rclone:latest
+    container_name: media-stack-drive-http
+    user: "${PUID}:${PGID}"
+    environment:
+      - RCLONE_CONFIG=/config/rclone.conf
+      - XDG_CACHE_HOME=/tmp
+    volumes:
+      - ${CONFIG_ROOT:-./config}/uploader:/config:ro
+    command: ["serve", "http", "${DRIVE_DEST:-gdrive:Filmes}", "--addr", ":8080", "--read-only"]
     restart: unless-stopped
     networks: [media-net]
 
