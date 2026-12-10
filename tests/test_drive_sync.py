@@ -117,10 +117,11 @@ class FakeServers:
 
 
 class FakeDrive:
-    """Drive as folder names (None: unlistable), each holding files[name] or one small film;
-    uploads are recorded, not made."""
+    """Drive as folder names (None: unlistable), each holding files[name] or one small film,
+    with free bytes on the account (None: unknown); uploads are recorded, not made."""
 
-    def __init__(self, folders=frozenset(), files=None, upload_code=0):
+    def __init__(self, folders=frozenset(), files=None, upload_code=0, free=None):
+        self.free = free
         self.names = folders
         self.files = files if files is not None else {}
         self.upload_code = upload_code
@@ -132,6 +133,9 @@ class FakeDrive:
         return {
             d.casefold(): ds.DriveFolder(d, *self.files.get(d, ("film.mkv", 1))) for d in self.names
         }
+
+    def free_bytes(self):
+        return self.free
 
     def upload(self, folder):
         self.uploads.append(folder.name)
@@ -164,7 +168,16 @@ class Harness(unittest.TestCase):
             "movieFile": {"id": mid * 10, "relativePath": "film.mkv", "dateAdded": added},
         }
 
-    def sync(self, server, drive=frozenset(), upload_code=0, mode=ds.Mode.APAGAR, dry_run=False):
+    def sync(
+        self,
+        server,
+        drive=frozenset(),
+        upload_code=0,
+        mode=ds.Mode.APAGAR,
+        dry_run=False,
+        free=None,
+        min_free=0,
+    ):
         cfg = ds.Config(
             radarr_url="http://radarr",
             radarr_key="k",
@@ -175,9 +188,10 @@ class Harness(unittest.TestCase):
             mode=mode,
             seed=SEED,
             dry_run=dry_run,
+            min_free_bytes=min_free,
         )
 
-        self.drive = FakeDrive(drive, self.drive_files, upload_code)
+        self.drive = FakeDrive(drive, self.drive_files, upload_code, free)
         return ds.Sync(
             cfg,
             ds.Radarr(cfg.radarr_url, cfg.radarr_key, session=server),
@@ -332,6 +346,84 @@ class Pass(Harness):
         sync.run_pass(NOW)
         self.assertEqual(sorted(server.tags.values()), ["apagar", "auto", "semear"])
         self.assertEqual(server.mm["rescanAfterRefresh"], "never")
+
+
+class DriveSpace(Harness):
+    def test_too_little_room_keeps_the_local_copy_and_uploads_nothing(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        with self.assertLogs("drive_sync", "WARNING") as logs:
+            out = self.sync(server, free=10, min_free=10).run_pass(NOW)  # film is 1 byte
+        self.assertEqual(self.drive.uploads, [])
+        self.assertTrue(self.exists("Mirror (1975)"))
+        self.assertEqual(server.unmonitored, [])
+        self.assertEqual(out[ds.Outcome.NO_SPACE], 1)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_room_is_used_up_film_by_film_within_a_pass(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)"), self.movie(2, "Stalker (1979)")])
+        out = self.sync(server, free=11, min_free=10).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)"])
+        self.assertEqual(out[ds.Outcome.NO_SPACE], 1)
+
+    def test_a_failed_upload_takes_no_room(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)"), self.movie(2, "Stalker (1979)")])
+        with self.assertLogs("drive_sync", "ERROR"):
+            out = self.sync(server, free=11, min_free=10, upload_code=1).run_pass(NOW)
+        self.assertEqual(self.drive.uploads, ["Mirror (1975)", "Stalker (1979)"])
+        self.assertEqual(out[ds.Outcome.NO_SPACE], 0)
+
+    def test_dry_run_predicts_the_same_room(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)"), self.movie(2, "Stalker (1979)")])
+        out = self.sync(server, free=11, min_free=10, dry_run=True).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.NO_SPACE], 1)
+
+    def test_film_already_on_drive_needs_no_room(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        out = self.sync(server, drive={"Mirror (1975)"}, free=0, min_free=10).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.FREED], 1)
+
+    def test_what_a_film_on_drive_still_lacks_needs_room(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        (self.root / "Mirror (1975)" / "Mirror.srt").write_bytes(b"s" * 20)
+        out = self.sync(server, drive={"Mirror (1975)"}, free=25, min_free=10).run_pass(NOW)
+        self.assertEqual((out[ds.Outcome.NO_SPACE], self.drive.uploads), (1, []))
+
+    def test_adoption_runs_with_drive_full(self):
+        server = FakeServers(
+            [{"id": 1, "hasFile": False, "path": str(self.root / "Mirror (1975)")}]
+        )
+        self.drive_files["Mirror (1975)"] = ("m.mkv", 10)
+        out = self.sync(server, drive={"Mirror (1975)"}, free=0, min_free=10).run_pass(NOW)
+        self.assertEqual(out[ds.Outcome.ADOPTED], 1)
+
+    def test_unknown_free_space_does_not_block(self):
+        server = FakeServers([self.movie(1, "Mirror (1975)")])
+        self.assertEqual(
+            self.sync(server, free=None, min_free=10).run_pass(NOW)[ds.Outcome.FREED], 1
+        )
+
+
+class ReadFree(unittest.TestCase):
+    def about(self, code, stdout):
+        done = subprocess.CompletedProcess([], code, stdout=stdout, stderr="boom")
+        with mock.patch.object(ds.subprocess, "run", return_value=done) as run:
+            free = ds.Drive("gdrive:Filmes/sub").free_bytes()
+        self.assertEqual(run.call_args.args[0][:3], ["rclone", "about", "gdrive:"])
+        return free
+
+    def test_reads_free_bytes_of_the_remote(self):
+        self.assertEqual(self.about(0, '{"total": 100, "free": 42}'), 42)
+
+    def test_failure_or_garbage_is_unknown(self):
+        with self.assertLogs("drive_sync", "WARNING"):
+            self.assertIsNone(self.about(1, ""))
+            self.assertIsNone(self.about(0, "not json"))
+            self.assertIsNone(self.about(0, "{}"))
+
+    def test_min_free_comes_from_env_in_gb(self):
+        env = {"RADARR_API_KEY": "k", "DRIVE_MIN_FREE_GB": "1.5"}
+        with mock.patch.dict(ds.os.environ, env, clear=True):
+            self.assertEqual(ds.config_from_env(False).min_free_bytes, int(1.5 * 1024**3))
 
 
 class Adopt(Harness):
